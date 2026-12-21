@@ -193,3 +193,13 @@ WASAPI loopback + mic → PCM ring ─────────────┤  (
   cut, so it can run up to one GOP (about a second) longer than requested.
 - Audio and video are independent clocks (QPC / SystemRelativeTime). The PCM
   window is trimmed to the video window at save time.
+
+## AI disclosure
+
+This is a personal project, built for my own use; it is not intended or
+promised to be a supported tool for other people. It was built
+100% using AI.
+
+If you find it useful, feel free to use, modify, share, or redistribute it.
+Third-party components may have their own license terms; check those terms
+before using or redistributing them.

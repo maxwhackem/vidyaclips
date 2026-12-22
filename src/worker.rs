@@ -26,6 +26,7 @@ use crate::config::log_line;
 use crate::encode::EncoderConfig;
 use crate::mf::MfGuard;
 use crate::pipeline::{Recorder, SaveReport};
+use crate::screenshot::{self, ShotFormat};
 
 /// Posted to the tray window whenever a [`UiEvent`] is queued.
 pub const WM_APP_EVENT: u32 = WM_APP + 2;
@@ -59,6 +60,11 @@ pub enum UiEvent {
     },
     SaveDone(SaveReport),
     SaveFailed {
+        path: PathBuf,
+        error: String,
+    },
+    ScreenshotSaved(PathBuf),
+    ScreenshotFailed {
         path: PathBuf,
         error: String,
     },
@@ -103,6 +109,11 @@ impl Notifier {
 
 pub enum Command {
     Save { secs: f32, path: PathBuf },
+    Screenshot {
+        path: PathBuf,
+        format: ShotFormat,
+        clipboard: bool,
+    },
     Stop,
 }
 
@@ -139,6 +150,18 @@ impl Worker {
     /// Queue a save. Returns false when the recorder thread has already ended.
     pub fn save(&self, secs: f32, path: PathBuf) -> bool {
         self.tx.send(Command::Save { secs, path }).is_ok()
+    }
+
+    /// Queue a screenshot of the newest frame. Returns false when the recorder
+    /// thread has already ended.
+    pub fn screenshot(&self, path: PathBuf, format: ShotFormat, clipboard: bool) -> bool {
+        self.tx
+            .send(Command::Screenshot {
+                path,
+                format,
+                clipboard,
+            })
+            .is_ok()
     }
 
     /// True once the recorder thread is gone. The UI uses this so a thread that
@@ -222,6 +245,13 @@ fn record_loop(
                 }
                 Ok(Command::Save { secs, path }) => {
                     do_save(&rec, secs, path, notify);
+                }
+                Ok(Command::Screenshot {
+                    path,
+                    format,
+                    clipboard,
+                }) => {
+                    do_screenshot(&rec, path, format, clipboard, notify);
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -327,6 +357,58 @@ fn do_save(rec: &Recorder, secs: f32, path: PathBuf, notify: &Arc<Notifier>) {
         notify.post(UiEvent::SaveFailed {
             path,
             error: anyhow!("could not start save thread: {e}").to_string(),
+        });
+    }
+}
+
+/// Copy the newest frame off the GPU here, where the recorder lives, then
+/// encode it on a helper thread. The copy is a single texture read; encoding
+/// a PNG can take a few hundred milliseconds, which must not stall capture.
+fn do_screenshot(
+    rec: &Recorder,
+    path: PathBuf,
+    format: ShotFormat,
+    clipboard: bool,
+    notify: &Arc<Notifier>,
+) {
+    let (width, height, pixels) = match rec.latest_frame_bgra() {
+        Ok(frame) => frame,
+        Err(e) => {
+            notify.post(UiEvent::ScreenshotFailed {
+                path,
+                error: format!("{e:#}"),
+            });
+            return;
+        }
+    };
+
+    let notify_thread = notify.clone();
+    let path_thread = path.clone();
+    let spawned = std::thread::Builder::new()
+        .name("vidyaclips-screenshot".into())
+        .spawn(move || {
+            // The encoder runs on this thread, so it needs COM initialised here.
+            let result = crate::mf::MfGuard::init().and_then(|_com| {
+                if clipboard {
+                    if let Err(e) = screenshot::copy_to_clipboard(width, height, &pixels) {
+                        log_line(&format!("screenshot: could not copy to clipboard: {e:#}"));
+                    }
+                }
+                screenshot::write(format, &path_thread, width, height, &pixels)
+            });
+            match result {
+                Ok(()) => notify_thread.post(UiEvent::ScreenshotSaved(path_thread)),
+                Err(e) => notify_thread.post(UiEvent::ScreenshotFailed {
+                    path: path_thread,
+                    error: format!("{e:#}"),
+                }),
+            }
+        });
+
+    if let Err(e) = spawned {
+        notify.post(UiEvent::ScreenshotFailed {
+            path,
+            error: anyhow!("could not start screenshot thread: {e}").to_string(),
         });
     }
 }

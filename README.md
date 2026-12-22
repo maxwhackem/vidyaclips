@@ -28,12 +28,33 @@ answer. Left- or right-click the tray icon for:
 | --- | --- |
 | Save last 30 s | Same as the main hotkey |
 | Save last 15 s | Same as the short hotkey |
+| Take screenshot | Same as the screenshot hotkey (needs the buffer running) |
 | Start/Stop buffer | Frees the GPU encoder without closing the app |
 | Settings... | Native settings window |
 | Open clips folder | Opens the output folder in Explorer |
 | Exit | Stops the buffer and closes |
 
 The hotkeys save clips directly; either tray-icon click opens the menu.
+
+### Screenshots
+
+The screenshot hotkey (`Ctrl+Alt+F8` by default) saves a PNG or JPEG of the
+screen, in its own folder (Pictures by default) with its own filename template.
+It can be turned off completely in the *Screenshots* tab of Settings, and it has
+its own toast switch.
+
+Screenshots reuse the replay buffer's newest frame rather than starting a second
+capture, so taking one does not interrupt the buffer, and the buffer must be
+running. PrtScrn can be the screenshot hotkey. While VidyaClips runs, a bare
+PrtScrn press is taken for the screenshot and does not reach Windows, so the
+Snipping Tool and other apps do not see that key. Combinations such as
+Ctrl+PrtScrn still reach Windows. A bare PrtScrn screenshot is also copied to
+the clipboard, as Windows' own PrtScn does, so it pastes straight into other
+apps. The toast is kept out of screenshots by the same mechanism as clip toasts.
+
+To set PrtScrn as the hotkey, click the hotkey field in the Screenshots tab and
+press the key. The field takes PrtScrn while it has focus, so this works even
+though Windows normally takes that key.
 
 ## Settings
 
@@ -64,6 +85,13 @@ hotkeys, or notification position applies immediately.
 | `filename` | `%windowname%_%fulldate%_%time%` | Name template for new clips (see below) |
 | `hotkey_save` | `Ctrl+Alt+F10` | Bare keys like `F8` work too; keys reserved by Windows need a modifier |
 | `hotkey_short` | `Ctrl+Alt+F9` | Must differ from the main hotkey |
+| `screenshot_enabled` | `true` | Turns screenshots and their hotkey on or off |
+| `hotkey_screenshot` | `Ctrl+Alt+F8` | PrtScrn is allowed here; must differ from the clip hotkeys |
+| `screenshot_format` | `"png"` | `png` or `jpg` |
+| `screenshot_jpeg_quality` | `90` | JPEG quality, 60–100; ignored for PNG |
+| `screenshot_dir` | Your Pictures folder | Separate from the clips folder |
+| `screenshot_filename` | `screenshot_%fulldate%_%time%` | Same tokens as `filename` |
+| `screenshot_toast` | `true` | Show a toast after a screenshot is saved |
 | `toast_position` | `"top_right"` | `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `custom` |
 | `toast_x`, `toast_y` | `24`, `24` | Custom toast position in pixels from the screen's upper-left |
 | `toast_enabled` | `true` | Show the notification toast |

@@ -166,6 +166,18 @@ impl Recorder {
         self.encode(idx, pts)
     }
 
+    /// Copy the newest captured frame to the CPU as BGRA, at capture
+    /// resolution. It is the frame the buffer already holds, so a screenshot
+    /// costs one GPU copy and never starts a second capture session.
+    pub fn latest_frame_bgra(&self) -> Result<(u32, u32, Vec<u8>)> {
+        if self.frames == 0 {
+            bail!("no frame captured yet (capture still warming up?)");
+        }
+        let count = self.gpu.bgra_count();
+        let idx = (self.bgra_cursor + count - 1) % count;
+        self.gpu.read_back_bgra(idx)
+    }
+
     /// Re-encode the newest frame under a new timestamp. WGC only delivers frames
     /// when the screen changes, so a paused game would otherwise leave holes in
     /// the timeline and make clips play back too fast.

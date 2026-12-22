@@ -9,16 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DeleteObject, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL,
     FrameRect, GetDC, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, TRANSPARENT,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, TRANSPARENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, TCIF_TEXT, TCITEMW,
+    TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
@@ -30,9 +34,11 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::app::App;
 use crate::capture::monitors;
 use crate::config::{
-    DEFAULT_FILENAME, Hotkey, MAX_AUDIO_KBPS, MAX_BITRATE_MBPS, MAX_CLIP_SECS, MIN_AUDIO_KBPS,
-    MIN_BITRATE_MBPS, MIN_CLIP_SECS, MIN_SHORT_CLIP_SECS, Settings, preview_filename,
+    DEFAULT_FILENAME, DEFAULT_SHOT_FILENAME, Hotkey, MAX_AUDIO_KBPS, MAX_BITRATE_MBPS,
+    MAX_CLIP_SECS, MAX_SHOT_JPEG_QUALITY, MIN_AUDIO_KBPS, MIN_BITRATE_MBPS, MIN_CLIP_SECS,
+    MIN_SHORT_CLIP_SECS, MIN_SHOT_JPEG_QUALITY, Settings, preview_filename,
 };
+use crate::key_hook;
 
 const ID_SAVE: i32 = 1; // IDOK, so Enter works through IsDialogMessage
 const ID_CANCEL: i32 = 2; // IDCANCEL, same for Escape
@@ -65,9 +71,22 @@ const ID_TOAST_TEST: i32 = 138;
 const ID_GITHUB: i32 = 139;
 const ID_FILENAME_DEFAULT: i32 = 140;
 const ID_FILENAME_HELP: i32 = 141;
+const ID_TABS: i32 = 150;
+const ID_SHOT_ENABLED: i32 = 151;
+const ID_SHOT_HOTKEY: i32 = 152;
+const ID_SHOT_FORMAT: i32 = 153;
+const ID_SHOT_OUT: i32 = 154;
+const ID_SHOT_BROWSE: i32 = 155;
+const ID_SHOT_FILENAME: i32 = 156;
+const ID_SHOT_FILENAME_DEFAULT: i32 = 157;
+const ID_SHOT_TOAST: i32 = 158;
+const ID_SHOT_QUALITY: i32 = 159;
+const ID_SHOT_FILENAME_HELP: i32 = 160;
+/// How far the Clips page moves down to make room for the tab strip.
+const TAB_OFFSET: i32 = 30;
 
 const CLIENT_W: i32 = 486;
-const CLIENT_H: i32 = 696;
+const CLIENT_H: i32 = 726;
 
 /// Shown (and opened) at the bottom left of the window. Static link: the app
 /// itself never touches the network.
@@ -215,6 +234,15 @@ struct Controls {
     help_button: HWND,
     link: HWND,
     autostart: HWND,
+    tabs: HWND,
+    shot_enabled: HWND,
+    shot_hotkey: HWND,
+    shot_format: HWND,
+    shot_quality: HWND,
+    shot_filename_help: HWND,
+    shot_out: HWND,
+    shot_filename: HWND,
+    shot_toast: HWND,
 }
 
 pub struct Form {
@@ -230,6 +258,9 @@ pub struct Form {
     help_hwnd: HWND,
     /// Underlined copy of the UI font, so the repository link reads as a link.
     font_link: HFONT,
+    /// Controls belonging to each tab page, shown or hidden as the tab changes.
+    /// Index 0 is Clips, 1 is Screenshots; the Save bar is on every page.
+    pages: [Vec<HWND>; 2],
 }
 
 impl Drop for Form {
@@ -260,6 +291,7 @@ pub unsafe fn open(app: *mut App, settings: Settings) -> Result<()> {
         c: Controls::default(),
         help_hwnd: HWND::default(),
         font_link: create_font_with(true),
+        pages: [Vec::new(), Vec::new()],
     });
     let form_ptr = Box::into_raw(form);
 
@@ -610,6 +642,25 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     let f = form.font;
     let s = form.settings.clone();
 
+    // The tab strip is created first so it sits below every page in z-order.
+    init_tab_classes();
+    form.c.tabs = child(
+        hwnd,
+        w!("SysTabControl32"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        ID_TABS,
+        12,
+        8,
+        462,
+        650,
+        f,
+    );
+    tab_insert(form.c.tabs, 0, "Clips");
+    tab_insert(form.c.tabs, 1, "Screenshots");
+
+    // --- Clips page: laid out at the original coordinates, then moved down.
+    let before_clips = children(hwnd);
     group(hwnd, "Buffer", 12, 12, 462, 108, f);
     label(hwnd, "Clip length", 26, 36, 78, 18, f);
     form.c.clip = edit(hwnd, &num(s.clip_secs), ID_CLIP, 108, 33, 56, 23, f);
@@ -760,8 +811,8 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     label(hwnd, "Y", 352, 570, 16, 18, f);
     form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 567, 54, 23, f);
 
-    form.c.toast_enabled = check(hwnd, "Show toast", ID_TOAST_ENABLED, 26, 595, 110, f);
-    form.c.toast_sound = check(hwnd, "Sound", ID_TOAST_SOUND, 150, 595, 90, f);
+    form.c.toast_enabled = check(hwnd, "Show clip toast", ID_TOAST_ENABLED, 26, 595, 130, f);
+    form.c.toast_sound = check(hwnd, "Sound", ID_TOAST_SOUND, 166, 595, 90, f);
     button(hwnd, "Test toast", ID_TOAST_TEST, 376, 592, 82, 24, false, f);
     label(
         hwnd,
@@ -773,8 +824,16 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         f,
     );
 
-    button(hwnd, "Save", ID_SAVE, 274, 654, 90, 28, true, f);
-    button(hwnd, "Cancel", ID_CANCEL, 374, 654, 90, 28, false, f);
+    form.pages[0] = shift_page(hwnd, &before_clips, TAB_OFFSET);
+
+    // --- Screenshots page: coordinates already include the tab offset.
+    let before_shots = children(hwnd);
+    build_screenshot_page(form, hwnd, &s);
+    form.pages[1] = new_children(hwnd, &before_shots);
+
+    // --- Shared bottom bar, present on both tabs.
+    button(hwnd, "Save", ID_SAVE, 274, 684, 90, 28, true, f);
+    button(hwnd, "Cancel", ID_CANCEL, 374, 684, 90, 28, false, f);
 
     // Version and repository link hug the bottom-left corner. The link is a
     // static control with SS_NOTIFY (0x0100), so a click arrives as a command.
@@ -782,7 +841,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         hwnd,
         concat!("VidyaClips ", env!("CARGO_PKG_VERSION")),
         26,
-        654,
+        684,
         160,
         16,
         f,
@@ -794,7 +853,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0100),
         ID_GITHUB,
         26,
-        670,
+        700,
         // Only as wide as the word: a click anywhere in the control opens it.
         52,
         16,
@@ -878,6 +937,228 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     set_check(form.c.autostart, s.autostart);
     set_check(form.c.toast_enabled, s.toast_enabled);
     set_check(form.c.toast_sound, s.toast_sound);
+
+    combo_add(form.c.shot_format, "PNG (lossless)");
+    combo_add(form.c.shot_format, "JPEG");
+    combo_select(form.c.shot_format, if s.screenshot_format == "jpg" { 1 } else { 0 });
+    set_text(form.c.shot_quality, &s.screenshot_jpeg_quality.to_string());
+    set_check(form.c.shot_enabled, s.screenshot_enabled);
+    set_check(form.c.shot_toast, s.screenshot_toast);
+
+    // Start on Clips: the Screenshots page stays hidden until its tab is chosen.
+    show_page(form, 0);
+}
+
+/// The Screenshots tab. Coordinates are absolute: the tab strip already
+/// occupies the space the Clips page was moved out of.
+unsafe fn build_screenshot_page(form: &mut Form, hwnd: HWND, s: &Settings) {
+    let f = form.font;
+
+    group(hwnd, "Screenshots", 12, 42, 462, 116, f);
+    form.c.shot_enabled = check(
+        hwnd,
+        "Take screenshots with a hotkey",
+        ID_SHOT_ENABLED,
+        26,
+        66,
+        300,
+        f,
+    );
+    label(hwnd, "Hotkey", 26, 96, 60, 18, f);
+    form.c.shot_hotkey = hotkey_edit(
+        hwnd,
+        &s.hotkey_screenshot,
+        ID_SHOT_HOTKEY,
+        90,
+        93,
+        150,
+        23,
+        f,
+    );
+    label(hwnd, "Format", 262, 96, 50, 18, f);
+    form.c.shot_format = combo(hwnd, ID_SHOT_FORMAT, 316, 93, 146, f);
+    label(
+        hwnd,
+        "Press a key or combination. PrtScrn works too.",
+        26,
+        124,
+        230,
+        16,
+        f,
+    );
+    label(hwnd, "JPEG quality", 262, 124, 84, 18, f);
+    form.c.shot_quality = edit(
+        hwnd,
+        &s.screenshot_jpeg_quality.to_string(),
+        ID_SHOT_QUALITY,
+        350,
+        121,
+        50,
+        23,
+        f,
+    );
+    label(hwnd, "60-100", 406, 124, 56, 18, f);
+
+    group(hwnd, "Output", 12, 170, 462, 96, f);
+    label(hwnd, "Folder", 26, 196, 40, 18, f);
+    form.c.shot_out = edit(hwnd, &s.screenshot_dir, ID_SHOT_OUT, 70, 193, 298, 23, f);
+    button(
+        hwnd,
+        "Browse...",
+        ID_SHOT_BROWSE,
+        376,
+        191,
+        82,
+        26,
+        false,
+        f,
+    );
+    label(hwnd, "Filename", 26, 224, 50, 18, f);
+    form.c.shot_filename = edit(
+        hwnd,
+        &s.screenshot_filename,
+        ID_SHOT_FILENAME,
+        104,
+        221,
+        240,
+        23,
+        f,
+    );
+    form.c.shot_filename_help = button(hwnd, "?", ID_SHOT_FILENAME_HELP, 350, 219, 22, 26, false, f);
+    button(
+        hwnd,
+        "Default",
+        ID_SHOT_FILENAME_DEFAULT,
+        378,
+        219,
+        72,
+        26,
+        false,
+        f,
+    );
+
+    group(hwnd, "Notifications", 12, 278, 462, 80, f);
+    form.c.shot_toast = check(
+        hwnd,
+        "Show screenshot toast",
+        ID_SHOT_TOAST,
+        26,
+        302,
+        200,
+        f,
+    );
+    label(
+        hwnd,
+        "Position and sound come from the Clips tab.",
+        26,
+        328,
+        430,
+        16,
+        f,
+    );
+    label(
+        hwnd,
+        "Screenshots copy the newest frame of the replay buffer,",
+        26,
+        372,
+        430,
+        16,
+        f,
+    );
+    label(
+        hwnd,
+        "so the buffer has to be running. Toasts never appear in them.",
+        26,
+        390,
+        430,
+        16,
+        f,
+    );
+}
+
+/// Register the tab strip's window class. Needed once per process before a
+/// `SysTabControl32` can be created.
+unsafe fn init_tab_classes() {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_TAB_CLASSES,
+    };
+    let _ = InitCommonControlsEx(&icc);
+}
+
+unsafe fn tab_insert(tabs: HWND, index: usize, text: &str) {
+    let mut buf = wide(text);
+    let item = TCITEMW {
+        mask: TCIF_TEXT,
+        pszText: PWSTR(buf.as_mut_ptr()),
+        ..Default::default()
+    };
+    SendMessageW(
+        tabs,
+        TCM_INSERTITEMW,
+        Some(WPARAM(index)),
+        Some(LPARAM(&item as *const TCITEMW as isize)),
+    );
+}
+
+/// Every child window of `parent`, in z-order.
+unsafe fn children(parent: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut c = GetWindow(parent, GW_CHILD).unwrap_or_default();
+    while !c.0.is_null() {
+        out.push(c);
+        c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
+    }
+    out
+}
+
+/// Children created since `before` was taken.
+unsafe fn new_children(parent: HWND, before: &[HWND]) -> Vec<HWND> {
+    children(parent)
+        .into_iter()
+        .filter(|c| !before.contains(c))
+        .collect()
+}
+
+/// Move the children created since `before` down by `dy` pixels, and return
+/// them as one tab page.
+unsafe fn shift_page(parent: HWND, before: &[HWND], dy: i32) -> Vec<HWND> {
+    let page = new_children(parent, before);
+    for &c in &page {
+        shift_down(parent, c, dy);
+    }
+    page
+}
+
+unsafe fn shift_down(parent: HWND, child: HWND, dy: i32) {
+    let mut rect = RECT::default();
+    if GetWindowRect(child, &mut rect).is_err() {
+        return;
+    }
+    // Screen coordinates to the parent's client area, which is what MoveWindow uses.
+    let mut origin = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let _ = ScreenToClient(parent, &mut origin);
+    let _ = MoveWindow(
+        child,
+        origin.x,
+        origin.y + dy,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        true,
+    );
+}
+
+/// Show one tab page and hide the other.
+unsafe fn show_page(form: &Form, index: usize) {
+    for (i, page) in form.pages.iter().enumerate() {
+        let cmd = if i == index { SW_SHOW } else { SW_HIDE };
+        for &c in page {
+            let _ = ShowWindow(c, cmd);
+        }
+    }
 }
 
 fn monitor_entries() -> Vec<(String, String)> {
@@ -1001,13 +1282,48 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
 
     s.autostart = check_state(form.c.autostart);
 
+    s.screenshot_enabled = check_state(form.c.shot_enabled);
+    s.hotkey_screenshot = text_of(form.c.shot_hotkey).trim().to_string();
+    let shot_hotkey = match Hotkey::parse(&s.hotkey_screenshot) {
+        Some(hk) => hk,
+        None => {
+            return Err(format!(
+                "\"{}\" is not a usable screenshot hotkey. Try PrtScrn, a bare key like F8, or a combo like Ctrl+Alt+F8.",
+                s.hotkey_screenshot
+            ));
+        }
+    };
+    if Some(shot_hotkey) == Hotkey::parse(&s.hotkey_save)
+        || Some(shot_hotkey) == Hotkey::parse(&s.hotkey_short)
+    {
+        return Err("The screenshot hotkey must differ from the two clip hotkeys.".into());
+    }
+    s.screenshot_format = match combo_index(form.c.shot_format) {
+        1 => "jpg".into(),
+        _ => "png".into(),
+    };
+    s.screenshot_jpeg_quality = parse_num(text_of(form.c.shot_quality), "JPEG quality")?;
+    if !(MIN_SHOT_JPEG_QUALITY..=MAX_SHOT_JPEG_QUALITY).contains(&s.screenshot_jpeg_quality) {
+        return Err(format!(
+            "JPEG quality must be between {} and {}.",
+            MIN_SHOT_JPEG_QUALITY, MAX_SHOT_JPEG_QUALITY
+        ));
+    }
+    s.screenshot_dir = text_of(form.c.shot_out).trim().to_string();
+    if s.screenshot_dir.is_empty() {
+        return Err("Choose a folder for screenshots.".into());
+    }
+    s.screenshot_filename = text_of(form.c.shot_filename).trim().to_string();
+    s.screenshot_toast = check_state(form.c.shot_toast);
+
     s.clamp();
     Ok(s)
 }
 
-/// Show or hide the token list. Clicking "?" toggles it; clicking the popup, or
-/// moving or deactivating the settings window, dismisses it.
-unsafe fn toggle_help(form: &mut Form) {
+/// Show or hide the token guide, positioned below `anchor` (a `?` button).
+/// Clicking that button toggles it; clicking the popup, or moving or
+/// deactivating the settings window, dismisses it.
+unsafe fn toggle_help(form: &mut Form, anchor: HWND) {
     let was_visible = !form.help_hwnd.0.is_null() && IsWindowVisible(form.help_hwnd).as_bool();
     if !form.help_hwnd.0.is_null() {
         let _ = DestroyWindow(form.help_hwnd);
@@ -1018,7 +1334,7 @@ unsafe fn toggle_help(form: &mut Form) {
     }
 
     let mut button = RECT::default();
-    if GetWindowRect(form.c.help_button, &mut button).is_err() {
+    if GetWindowRect(anchor, &mut button).is_err() {
         return;
     }
 
@@ -1149,6 +1465,13 @@ unsafe extern "system" fn hotkey_edit_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // While a hotkey field has focus, PrtScrn is routed to it, because
+    // Windows would otherwise take the press for its own screenshot.
+    if msg == WM_SETFOCUS {
+        let _ = key_hook::begin_capture(hwnd);
+    } else if msg == WM_KILLFOCUS {
+        key_hook::end_capture();
+    }
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let vk = wparam.0 as u32;
         // Modifier keys are only part of a chord; wait for the non-modifier
@@ -1292,8 +1615,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     set_text(form.c.filename, DEFAULT_FILENAME);
                     LRESULT(0)
                 }
+                ID_SHOT_BROWSE => {
+                    browse_shots(form);
+                    LRESULT(0)
+                }
+                ID_SHOT_FILENAME_DEFAULT => {
+                    set_text(form.c.shot_filename, DEFAULT_SHOT_FILENAME);
+                    LRESULT(0)
+                }
+                ID_SHOT_FILENAME_HELP => {
+                    toggle_help(form, form.c.shot_filename_help);
+                    LRESULT(0)
+                }
                 ID_FILENAME_HELP => {
-                    toggle_help(form);
+                    toggle_help(form, form.c.help_button);
                     LRESULT(0)
                 }
                 ID_TOAST_TEST => {
@@ -1333,6 +1668,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_NOTIFY => {
+            // The tab strip reports a change of page with TCN_SELCHANGE.
+            let hdr = lparam.0 as *const NMHDR;
+            if !hdr.is_null() && (*hdr).idFrom == ID_TABS as usize && (*hdr).code == TCN_SELCHANGE {
+                let index = SendMessageW(
+                    form.c.tabs,
+                    TCM_GETCURSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0;
+                show_page(form, index.clamp(0, 1) as usize);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE => {
             // Leaving the window (or clicking another app) closes the popup.
             if wparam.0 & 0xffff == 0 {
@@ -1350,6 +1701,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            key_hook::end_capture();
             let tray = form.tray;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
@@ -1363,6 +1715,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn browse(form: &Form) {
     if let Some(folder) = pick_folder(form.hwnd, "Choose where clips are saved") {
         set_text(form.c.out, &folder);
+    }
+}
+
+unsafe fn browse_shots(form: &Form) {
+    if let Some(folder) = pick_folder(form.hwnd, "Choose where screenshots are saved") {
+        set_text(form.c.shot_out, &folder);
     }
 }
 

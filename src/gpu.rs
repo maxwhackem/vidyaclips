@@ -275,6 +275,55 @@ impl Gpu {
         }
     }
 
+    /// Copy one captured BGRA frame to the CPU as tightly packed rows
+    /// (`width * 4` bytes each). Used for screenshots; the GPU copy is a
+    /// snapshot, so the pool texture is free to be reused straight afterwards.
+    pub fn read_back_bgra(&self, idx: usize) -> Result<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let src = &self.bgra[idx].0;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut desc);
+            let (w, h) = (desc.Width as usize, desc.Height as usize);
+            let staging = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging_tex = None;
+            self.device
+                .CreateTexture2D(&staging, None, Some(&mut staging_tex))?;
+            let staging_tex: ID3D11Texture2D = staging_tex.unwrap();
+            self.ctx.CopyResource(&staging_tex, src);
+            self.ctx.Flush();
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("Map staging BGRA")?;
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *const u8;
+
+            let row_bytes = w * 4;
+            let mut out = vec![0u8; row_bytes * h];
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
+                out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
+            }
+            self.ctx.Unmap(&staging_tex, 0);
+            Ok((desc.Width, desc.Height, out))
+        }
+    }
+
     /// Copy a texture to the CPU as tightly packed NV12 (Y plane then UV
     /// plane). Used by tests to prove the BT.709 conversion without an encoder in
     /// the loop.

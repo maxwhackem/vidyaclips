@@ -14,6 +14,7 @@ pub mod mf;
 pub mod mux;
 pub mod pipeline;
 pub mod ring;
+pub mod screenshot;
 pub mod settings_ui;
 pub mod source;
 pub mod toaster;

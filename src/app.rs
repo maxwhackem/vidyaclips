@@ -27,6 +27,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::capture::{MonitorInfo, monitors, primary_monitor};
 use crate::config::{Hotkey, Settings, default_out_dir, log_line};
+use crate::screenshot::ShotFormat;
 use crate::settings_ui::{self, WM_APP_SETTINGS_CLOSED};
 use crate::toaster;
 use crate::worker::{Notifier, Status, UiEvent, WM_APP_EVENT, Worker};
@@ -34,6 +35,10 @@ use crate::worker::{Notifier, Status, UiEvent, WM_APP_EVENT, Worker};
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const ID_HOTKEY_FULL: i32 = 1;
 const ID_HOTKEY_SHORT: i32 = 2;
+const ID_HOTKEY_SHOT: i32 = 3;
+/// `VK_SNAPSHOT`. Windows keeps this key for itself unless it has a modifier,
+/// but a bare PrtScrn is the screenshot key on request, so it is allowed there.
+const VK_SNAPSHOT: u32 = 0x2C;
 
 const MENU_STATUS: usize = 2100;
 const MENU_SAVE: usize = 2101;
@@ -42,6 +47,7 @@ const MENU_TOGGLE: usize = 2103;
 const MENU_SETTINGS: usize = 2104;
 const MENU_FOLDER: usize = 2105;
 const MENU_EXIT: usize = 2106;
+const MENU_SCREENSHOT: usize = 2107;
 
 pub struct App {
     pub(crate) hwnd: HWND,
@@ -51,12 +57,16 @@ pub struct App {
     worker: Option<Worker>,
     hotkey_full: i32,
     hotkey_short: i32,
+    hotkey_shot: i32,
     tray_added: bool,
     saves_in_flight: u32,
     status: Option<Status>,
     /// Path handed to the most recent save, so two saves inside the same
     /// second cannot be given the same filename.
     last_save_path: std::path::PathBuf,
+    /// Same idea for screenshots: the encoder thread may not have written the
+    /// previous file yet when the next key press asks for a name.
+    last_shot_path: std::path::PathBuf,
     tip: String,
     quit_done: bool,
 }
@@ -114,10 +124,12 @@ pub fn run(settings: Settings) -> Result<()> {
         worker: None,
         hotkey_full: 0,
         hotkey_short: 0,
+        hotkey_shot: 0,
         tray_added: false,
         saves_in_flight: 0,
         status: None,
         last_save_path: std::path::PathBuf::new(),
+        last_shot_path: std::path::PathBuf::new(),
         tip: String::new(),
         quit_done: false,
     });
@@ -276,6 +288,10 @@ impl App {
                 let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_short);
                 self.hotkey_short = 0;
             }
+            if self.hotkey_shot != 0 {
+                let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_shot);
+                self.hotkey_shot = 0;
+            }
         }
         log_line("vidyaclips stopped");
     }
@@ -345,27 +361,37 @@ impl App {
 
     fn register_hotkeys(&mut self) {
         unsafe {
-            if self.hotkey_full != 0 {
-                let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_full);
-                self.hotkey_full = 0;
-            }
-            if self.hotkey_short != 0 {
-                let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_short);
-                self.hotkey_short = 0;
+            for id in [ID_HOTKEY_FULL, ID_HOTKEY_SHORT, ID_HOTKEY_SHOT] {
+                self.unregister_hotkey(id);
             }
 
-            for (id, text, which) in [
-                (ID_HOTKEY_FULL, self.settings.hotkey_save.as_str(), "full"),
+            let mut wanted = vec![
+                (
+                    ID_HOTKEY_FULL,
+                    self.settings.hotkey_save.clone(),
+                    "full",
+                ),
                 (
                     ID_HOTKEY_SHORT,
-                    self.settings.hotkey_short.as_str(),
+                    self.settings.hotkey_short.clone(),
                     "short",
                 ),
-            ] {
-                let Some(hk) = Hotkey::parse(text) else {
+            ];
+            // Turning screenshots off releases their hotkey entirely.
+            if self.settings.screenshot_enabled {
+                wanted.push((
+                    ID_HOTKEY_SHOT,
+                    self.settings.hotkey_screenshot.clone(),
+                    "screenshot",
+                ));
+            }
+
+            for (id, text, which) in wanted {
+                let Some(hk) = Hotkey::parse(&text) else {
                     continue;
                 };
-                if Hotkey::is_reserved(hk.vk) && hk.mods == 0 {
+                let bare_printscreen_ok = id == ID_HOTKEY_SHOT && hk.vk == VK_SNAPSHOT;
+                if Hotkey::is_reserved(hk.vk) && hk.mods == 0 && !bare_printscreen_ok {
                     let msg = format!(
                         "The {which} hotkey {} is reserved by Windows and cannot be grabbed. Add a modifier (Ctrl, Alt, Shift) or pick another key.",
                         hk.pretty()
@@ -378,10 +404,10 @@ impl App {
                 match RegisterHotKey(Some(self.hwnd), id, mods, hk.vk) {
                     Ok(()) => {
                         log_line(&format!("hotkey {which}: {}", hk.pretty()));
-                        if id == ID_HOTKEY_FULL {
-                            self.hotkey_full = id;
-                        } else {
-                            self.hotkey_short = id;
+                        match id {
+                            ID_HOTKEY_FULL => self.hotkey_full = id,
+                            ID_HOTKEY_SHORT => self.hotkey_short = id,
+                            _ => self.hotkey_shot = id,
                         }
                     }
                     Err(e) => {
@@ -394,6 +420,20 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Release one registration if this window holds it. Harmless when it
+    /// does not, so callers can clear all of them before re-registering.
+    unsafe fn unregister_hotkey(&mut self, id: i32) {
+        let held = match id {
+            ID_HOTKEY_FULL => &mut self.hotkey_full,
+            ID_HOTKEY_SHORT => &mut self.hotkey_short,
+            _ => &mut self.hotkey_shot,
+        };
+        if *held != 0 {
+            let _ = UnregisterHotKey(Some(self.hwnd), id);
+            *held = 0;
         }
     }
 
@@ -438,6 +478,39 @@ impl App {
             // a fatal error). Do not let the slot stay reserved.
             self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
             log_line("save request dropped: recorder thread is not running");
+        }
+    }
+
+    fn request_screenshot(&mut self) {
+        if !self.settings.screenshot_enabled {
+            return;
+        }
+        let Some(worker) = &self.worker else {
+            self.balloon(
+                "Buffer is stopped",
+                "Screenshots come from the replay buffer. Use \"Start buffer\" in the tray menu first.",
+                true,
+            );
+            return;
+        };
+
+        let mut suffix = 0u64;
+        let path = loop {
+            let candidate = self.settings.screenshot_path(suffix);
+            if candidate != self.last_shot_path && !candidate.exists() {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        self.last_shot_path = path.clone();
+        let format = ShotFormat::from_setting(
+            &self.settings.screenshot_format,
+            self.settings.screenshot_jpeg_quality,
+        );
+
+        log_line(&format!("screenshot requested -> {}", path.display()));
+        if !worker.screenshot(path, format) {
+            log_line("screenshot dropped: recorder thread is not running");
         }
     }
 
@@ -545,6 +618,19 @@ impl App {
                 let detail = format!("{}: {error}", path.display());
                 self.balloon("Clip not saved", &detail, true);
             }
+            UiEvent::ScreenshotSaved(path) => {
+                log_line(&format!("screenshot saved: {}", path.display()));
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.screenshot_balloon("Screenshot saved", &name, false);
+            }
+            UiEvent::ScreenshotFailed { path, error } => {
+                log_line(&format!("screenshot failed for {}: {error}", path.display()));
+                let detail = format!("{}: {error}", path.display());
+                self.balloon("Screenshot not saved", &detail, true);
+            }
         }
     }
 
@@ -553,7 +639,9 @@ impl App {
     pub(crate) fn apply_settings(&mut self, settings: Settings) {
         let restart = settings.recording_changed(&self.settings);
         let rekey = settings.hotkey_save != self.settings.hotkey_save
-            || settings.hotkey_short != self.settings.hotkey_short;
+            || settings.hotkey_short != self.settings.hotkey_short
+            || settings.hotkey_screenshot != self.settings.hotkey_screenshot
+            || settings.screenshot_enabled != self.settings.screenshot_enabled;
         let was_running = self.worker.is_some();
         self.settings = settings;
         if let Err(e) = self.settings.save() {
@@ -680,6 +768,20 @@ impl App {
             return;
         }
         let sound = !warning && title == "Clip saved" && self.settings.toast_sound;
+        self.show_toast(title, body, sound);
+    }
+
+    /// Toast for a finished screenshot. Its own switch, so it can be silenced
+    /// without losing clip toasts, and vice versa. Same position and sound.
+    fn screenshot_balloon(&self, title: &str, body: &str, warning: bool) {
+        if !self.tray_added || !self.settings.screenshot_toast {
+            return;
+        }
+        let sound = !warning && self.settings.toast_sound;
+        self.show_toast(title, body, sound);
+    }
+
+    fn show_toast(&self, title: &str, body: &str, sound: bool) {
         toaster::show(
             title,
             body,
@@ -720,6 +822,12 @@ impl App {
                 .map(|h| h.pretty())
                 .unwrap_or_default()
         );
+        let shot_label = format!(
+            "Take screenshot\t{}",
+            Hotkey::parse(&self.settings.hotkey_screenshot)
+                .map(|h| h.pretty())
+                .unwrap_or_default()
+        );
         let toggle_label = if running {
             "Stop buffer"
         } else {
@@ -754,6 +862,14 @@ impl App {
                 MENU_SHORT,
                 PCWSTR(wide(&short_label).as_ptr()),
             );
+            if self.settings.screenshot_enabled {
+                let _ = AppendMenuW(
+                    menu,
+                    item_flags,
+                    MENU_SCREENSHOT,
+                    PCWSTR(wide(&shot_label).as_ptr()),
+                );
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
@@ -794,7 +910,8 @@ impl App {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
             match chosen {
-                MENU_SAVE | MENU_SHORT | MENU_TOGGLE | MENU_SETTINGS | MENU_FOLDER | MENU_EXIT => {
+                MENU_SAVE | MENU_SHORT | MENU_SCREENSHOT | MENU_TOGGLE | MENU_SETTINGS
+                | MENU_FOLDER | MENU_EXIT => {
                     self.on_menu(chosen);
                 }
                 _ => {}
@@ -815,6 +932,7 @@ impl App {
                 let secs = self.settings.short_clip_secs;
                 self.request_save(secs);
             }
+            MENU_SCREENSHOT => self.request_screenshot(),
             MENU_TOGGLE => {
                 if self.worker.is_some() {
                     self.stop_worker();
@@ -907,6 +1025,7 @@ unsafe extern "system" fn tray_wndproc(
                     let secs = app.settings.short_clip_secs;
                     app.request_save(secs);
                 }
+                ID_HOTKEY_SHOT => app.request_screenshot(),
                 _ => {}
             }
             LRESULT(0)
@@ -928,7 +1047,7 @@ unsafe extern "system" fn tray_wndproc(
             // accepting WM_COMMAND keeps the actions reachable from the shell
             // and from tests.
             let id = (wparam.0 & 0xffff) as usize;
-            if (MENU_SAVE..=MENU_EXIT).contains(&id) {
+            if (MENU_SAVE..=MENU_SCREENSHOT).contains(&id) {
                 app.on_menu(id);
             }
             LRESULT(0)

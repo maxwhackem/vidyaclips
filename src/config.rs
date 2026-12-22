@@ -17,11 +17,13 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
-use windows::core::PWSTR;
+use windows::core::{GUID, PWSTR};
 
 use crate::audio::AudioConfig;
 use crate::encode::{Codec, EncoderConfig, RateControl};
@@ -31,27 +33,39 @@ use crate::encode::{Codec, EncoderConfig, RateControl};
 /// The first-run prompt asks the question; this is the answer when it is
 /// cancelled or cannot be shown, and the fallback for an empty setting.
 pub fn default_out_dir() -> String {
+    known_folder(&FOLDERID_Videos).unwrap_or_else(|| user_folder("Videos"))
+}
+
+/// Where screenshots go unless the user picked a folder: the Pictures folder.
+pub fn default_pictures_dir() -> String {
+    known_folder(&FOLDERID_Pictures).unwrap_or_else(|| user_folder("Pictures"))
+}
+
+/// A folder the shell knows about (Videos, Pictures, ...), or `None` when the
+/// shell cannot say where it is.
+fn known_folder(id: &GUID) -> Option<String> {
     unsafe {
-        if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
-            let mut len = 0;
-            if !path.0.is_null() {
-                while *path.0.add(len) != 0 {
-                    len += 1;
-                }
-            }
-            let text = if len == 0 {
-                String::new()
-            } else {
-                String::from_utf16_lossy(std::slice::from_raw_parts(path.0, len))
-            };
-            CoTaskMemFree(Some(path.0 as *const c_void));
-            if !text.is_empty() {
-                return text;
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let mut len = 0;
+        if !path.0.is_null() {
+            while *path.0.add(len) != 0 {
+                len += 1;
             }
         }
+        let text = if len == 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(std::slice::from_raw_parts(path.0, len))
+        };
+        CoTaskMemFree(Some(path.0 as *const c_void));
+        (!text.is_empty()).then_some(text)
     }
+}
+
+/// `%USERPROFILE%\<name>`, for when the shell cannot resolve the folder.
+fn user_folder(name: &str) -> String {
     match std::env::var("USERPROFILE") {
-        Ok(profile) if !profile.is_empty() => format!("{profile}\\Videos"),
+        Ok(profile) if !profile.is_empty() => format!("{profile}\\{name}"),
         _ => ".".into(),
     }
 }
@@ -64,6 +78,15 @@ pub const DEFAULT_FILENAME: &str = "%windowname%_%fulldate%_%time%";
 const MAX_STEM_CHARS: usize = 120;
 pub const DEFAULT_SAVE_HOTKEY: &str = "Ctrl+Alt+F10";
 pub const DEFAULT_SHORT_HOTKEY: &str = "Ctrl+Alt+F9";
+/// Screenshot hotkey. Bare PrtScrn is allowed for it (see `Hotkey::is_reserved`
+/// for why it is otherwise refused); a modifier combo avoids stealing the key
+/// from the Snipping Tool.
+pub const DEFAULT_SHOT_HOTKEY: &str = "Ctrl+Alt+F8";
+/// Screenshot name: same tokens as clips, with a `screenshot_` prefix.
+pub const DEFAULT_SHOT_FILENAME: &str = "screenshot_%fulldate%_%time%";
+pub const DEFAULT_SHOT_JPEG_QUALITY: u8 = 90;
+pub const MIN_SHOT_JPEG_QUALITY: u8 = 60;
+pub const MAX_SHOT_JPEG_QUALITY: u8 = 100;
 
 // Limits shared by the settings window, the clamp pass and the hand-edited
 // TOML path, so all three agree on what "valid" means.
@@ -119,6 +142,21 @@ pub struct Settings {
     /// Start the buffer when VidyaClips launches. Turning this off is useful
     /// when the tool should sit in the tray until asked.
     pub autostart: bool,
+    /// Screenshots from the buffer's newest frame. Off disables the feature
+    /// and its hotkey entirely.
+    pub screenshot_enabled: bool,
+    pub hotkey_screenshot: String,
+    /// "png" or "jpg".
+    pub screenshot_format: String,
+    /// JPEG quality, 60–100. Ignored for PNG.
+    pub screenshot_jpeg_quality: u8,
+    /// Folder for screenshots. Separate from the clips folder.
+    pub screenshot_dir: String,
+    /// Filename template for screenshots, expanded like the clip template.
+    pub screenshot_filename: String,
+    /// Show a toast after a screenshot is saved. Uses the clip toast's
+    /// position and sound.
+    pub screenshot_toast: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +188,13 @@ impl Default for Settings {
             toast_x: 24,
             toast_y: 24,
             autostart: true,
+            screenshot_enabled: true,
+            hotkey_screenshot: DEFAULT_SHOT_HOTKEY.into(),
+            screenshot_format: "png".into(),
+            screenshot_jpeg_quality: DEFAULT_SHOT_JPEG_QUALITY,
+            screenshot_dir: default_pictures_dir(),
+            screenshot_filename: DEFAULT_SHOT_FILENAME.into(),
+            screenshot_toast: true,
         }
     }
 }
@@ -246,6 +291,24 @@ impl Settings {
         if Hotkey::parse(&self.hotkey_short).is_none() {
             self.hotkey_short = DEFAULT_SHORT_HOTKEY.into();
         }
+        if Hotkey::parse(&self.hotkey_screenshot).is_none()
+            || self.hotkey_screenshot == self.hotkey_save
+            || self.hotkey_screenshot == self.hotkey_short
+        {
+            self.hotkey_screenshot = DEFAULT_SHOT_HOTKEY.into();
+        }
+        self.screenshot_jpeg_quality = self
+            .screenshot_jpeg_quality
+            .clamp(MIN_SHOT_JPEG_QUALITY, MAX_SHOT_JPEG_QUALITY);
+        if !matches!(self.screenshot_format.as_str(), "png" | "jpg") {
+            self.screenshot_format = "png".into();
+        }
+        if self.screenshot_dir.trim().is_empty() {
+            self.screenshot_dir = default_pictures_dir();
+        }
+        if self.screenshot_filename.trim().is_empty() {
+            self.screenshot_filename = DEFAULT_SHOT_FILENAME.into();
+        }
         if !matches!(
             self.toast_position.as_str(),
             "top_left" | "top_right" | "bottom_left" | "bottom_right" | "custom"
@@ -292,6 +355,28 @@ impl Settings {
             String::new()
         };
         Path::new(base).join(format!("{stem}{suffix}.mp4"))
+    }
+
+    /// Unique path for the next screenshot, e.g.
+    /// `C:\Users\you\Pictures\screenshot_2026-12-17_18-05-09.png`.
+    /// `counter` works like [`Settings::clip_path`]'s.
+    pub fn screenshot_path(&self, counter: u64) -> PathBuf {
+        let base = self.screenshot_dir.trim();
+        let time = ClipTime::now();
+        let (window, process) = foreground_names();
+        let stem = clip_stem(
+            &self.screenshot_filename,
+            &time,
+            window.as_deref(),
+            process.as_deref(),
+        );
+        let suffix = if counter > 0 {
+            format!("_{counter}")
+        } else {
+            String::new()
+        };
+        let ext = crate::screenshot::ShotFormat::from_setting(&self.screenshot_format, self.screenshot_jpeg_quality).extension();
+        Path::new(base).join(format!("{stem}{suffix}.{ext}"))
     }
 
     pub fn load() -> (Self, Option<String>) {
@@ -825,6 +910,44 @@ mod tests {
         assert!(Hotkey::parse("Ctrl+Alt").is_none());
         assert!(Hotkey::parse("Ctrl+F25").is_none());
         assert!(Hotkey::parse("Ctrl+Alt+F10+X").is_none());
+    }
+
+    #[test]
+    fn printscreen_is_allowed_as_a_screenshot_hotkey() {
+        // Bare PrtScrn is reserved for clip hotkeys (RegisterHotKey would
+        // steal it from every app), but the screenshot hotkey may use it.
+        let hk = Hotkey::parse("PrintScreen").unwrap();
+        assert_eq!(hk.vk, 0x2C);
+        assert_eq!(hk.mods, 0);
+        assert!(Hotkey::is_reserved(hk.vk));
+        assert_eq!(Hotkey::parse("prtsc").unwrap(), hk);
+    }
+
+    #[test]
+    fn screenshot_settings_fall_back_when_invalid() {
+        let mut s = Settings {
+            hotkey_screenshot: "not a key".into(),
+            screenshot_format: "bmp".into(),
+            screenshot_jpeg_quality: 200,
+            screenshot_dir: "  ".into(),
+            screenshot_filename: String::new(),
+            ..Settings::default()
+        };
+        s.clamp();
+        assert_eq!(s.hotkey_screenshot, DEFAULT_SHOT_HOTKEY);
+        assert_eq!(s.screenshot_format, "png");
+        assert_eq!(s.screenshot_jpeg_quality, MAX_SHOT_JPEG_QUALITY);
+        assert!(!s.screenshot_dir.trim().is_empty());
+        assert_eq!(s.screenshot_filename, DEFAULT_SHOT_FILENAME);
+
+        // A screenshot hotkey equal to a clip hotkey is reset rather than
+        // silently losing the registration.
+        let mut clash = Settings {
+            hotkey_screenshot: DEFAULT_SAVE_HOTKEY.into(),
+            ..Settings::default()
+        };
+        clash.clamp();
+        assert_eq!(clash.hotkey_screenshot, DEFAULT_SHOT_HOTKEY);
     }
 
     #[test]

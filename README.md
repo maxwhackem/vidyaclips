@@ -45,11 +45,11 @@ its own toast switch.
 
 Screenshots reuse the replay buffer's newest frame rather than starting a second
 capture, so taking one does not interrupt the buffer, and the buffer must be
-running. PrtScrn can be the screenshot hotkey; while VidyaClips runs it is
-grabbed by VidyaClips, so other apps do not receive that key. If PrtScrn does
-nothing, turn off *Use the PrtScn button to open screen snipping* in Windows'
-keyboard settings. The toast is kept out of screenshots by the same mechanism as
-clip toasts.
+running. PrtScrn can be the screenshot hotkey. While VidyaClips runs, a bare
+PrtScrn press is taken for the screenshot and does not reach Windows, so the
+Snipping Tool and other apps do not see that key. Combinations such as
+Ctrl+PrtScrn still reach Windows. The toast is kept out of screenshots by the
+same mechanism as clip toasts.
 
 ## Settings
 

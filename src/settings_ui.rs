@@ -80,6 +80,7 @@ const ID_SHOT_FILENAME: i32 = 156;
 const ID_SHOT_FILENAME_DEFAULT: i32 = 157;
 const ID_SHOT_TOAST: i32 = 158;
 const ID_SHOT_QUALITY: i32 = 159;
+const ID_SHOT_FILENAME_HELP: i32 = 160;
 /// How far the Clips page moves down to make room for the tab strip.
 const TAB_OFFSET: i32 = 30;
 
@@ -237,6 +238,7 @@ struct Controls {
     shot_hotkey: HWND,
     shot_format: HWND,
     shot_quality: HWND,
+    shot_filename_help: HWND,
     shot_out: HWND,
     shot_filename: HWND,
     shot_toast: HWND,
@@ -1017,15 +1019,16 @@ unsafe fn build_screenshot_page(form: &mut Form, hwnd: HWND, s: &Settings) {
         ID_SHOT_FILENAME,
         104,
         221,
-        274,
+        240,
         23,
         f,
     );
+    form.c.shot_filename_help = button(hwnd, "?", ID_SHOT_FILENAME_HELP, 350, 219, 22, 26, false, f);
     button(
         hwnd,
         "Default",
         ID_SHOT_FILENAME_DEFAULT,
-        384,
+        378,
         219,
         72,
         26,
@@ -1316,9 +1319,10 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
     Ok(s)
 }
 
-/// Show or hide the token list. Clicking "?" toggles it; clicking the popup, or
-/// moving or deactivating the settings window, dismisses it.
-unsafe fn toggle_help(form: &mut Form) {
+/// Show or hide the token guide, positioned below `anchor` (a `?` button).
+/// Clicking that button toggles it; clicking the popup, or moving or
+/// deactivating the settings window, dismisses it.
+unsafe fn toggle_help(form: &mut Form, anchor: HWND) {
     let was_visible = !form.help_hwnd.0.is_null() && IsWindowVisible(form.help_hwnd).as_bool();
     if !form.help_hwnd.0.is_null() {
         let _ = DestroyWindow(form.help_hwnd);
@@ -1329,7 +1333,7 @@ unsafe fn toggle_help(form: &mut Form) {
     }
 
     let mut button = RECT::default();
-    if GetWindowRect(form.c.help_button, &mut button).is_err() {
+    if GetWindowRect(anchor, &mut button).is_err() {
         return;
     }
 
@@ -1611,8 +1615,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     set_text(form.c.shot_filename, DEFAULT_SHOT_FILENAME);
                     LRESULT(0)
                 }
+                ID_SHOT_FILENAME_HELP => {
+                    toggle_help(form, form.c.shot_filename_help);
+                    LRESULT(0)
+                }
                 ID_FILENAME_HELP => {
-                    toggle_help(form);
+                    toggle_help(form, form.c.help_button);
                     LRESULT(0)
                 }
                 ID_TOAST_TEST => {

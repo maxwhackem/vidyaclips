@@ -27,6 +27,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::capture::{MonitorInfo, monitors, primary_monitor};
 use crate::config::{Hotkey, Settings, default_out_dir, log_line};
+use crate::key_hook;
 use crate::screenshot::ShotFormat;
 use crate::settings_ui::{self, WM_APP_SETTINGS_CLOSED};
 use crate::toaster;
@@ -288,6 +289,7 @@ impl App {
                 let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_short);
                 self.hotkey_short = 0;
             }
+            key_hook::remove();
             if self.hotkey_shot != 0 {
                 let _ = UnregisterHotKey(Some(self.hwnd), self.hotkey_shot);
                 self.hotkey_shot = 0;
@@ -390,6 +392,25 @@ impl App {
                 let Some(hk) = Hotkey::parse(&text) else {
                     continue;
                 };
+                // Windows owns a bare PrtScrn, so RegisterHotKey cannot be trusted
+                // with it. Watch the key with a keyboard hook instead.
+                if id == ID_HOTKEY_SHOT && hk.vk == VK_SNAPSHOT && hk.mods == 0 {
+                    match key_hook::install(self.hwnd) {
+                        Ok(()) => {
+                            log_line(&format!("hotkey {which}: {} (keyboard hook)", hk.pretty()));
+                            self.hotkey_shot = id;
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "Could not watch {} for screenshots ({e}).",
+                                hk.pretty()
+                            );
+                            log_line(&msg);
+                            self.balloon("Hotkey unavailable", &msg, true);
+                        }
+                    }
+                    continue;
+                }
                 let bare_printscreen_ok = id == ID_HOTKEY_SHOT && hk.vk == VK_SNAPSHOT;
                 if Hotkey::is_reserved(hk.vk) && hk.mods == 0 && !bare_printscreen_ok {
                     let msg = format!(
@@ -426,6 +447,9 @@ impl App {
     /// Release one registration if this window holds it. Harmless when it
     /// does not, so callers can clear all of them before re-registering.
     unsafe fn unregister_hotkey(&mut self, id: i32) {
+        if id == ID_HOTKEY_SHOT {
+            key_hook::remove();
+        }
         let held = match id {
             ID_HOTKEY_FULL => &mut self.hotkey_full,
             ID_HOTKEY_SHORT => &mut self.hotkey_short,
@@ -1040,6 +1064,10 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_APP_SETTINGS_CLOSED => {
             app.settings_closed();
+            LRESULT(0)
+        }
+        key_hook::WM_APP_PRINTSCREEN => {
+            app.request_screenshot();
             LRESULT(0)
         }
         WM_COMMAND => {

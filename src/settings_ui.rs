@@ -38,6 +38,7 @@ use crate::config::{
     MAX_CLIP_SECS, MAX_SHOT_JPEG_QUALITY, MIN_AUDIO_KBPS, MIN_BITRATE_MBPS, MIN_CLIP_SECS,
     MIN_SHORT_CLIP_SECS, MIN_SHOT_JPEG_QUALITY, Settings, preview_filename,
 };
+use crate::key_hook;
 
 const ID_SAVE: i32 = 1; // IDOK, so Enter works through IsDialogMessage
 const ID_CANCEL: i32 = 2; // IDCANCEL, same for Escape
@@ -1464,6 +1465,13 @@ unsafe extern "system" fn hotkey_edit_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // While a hotkey field has focus, PrtScrn is routed to it, because
+    // Windows would otherwise take the press for its own screenshot.
+    if msg == WM_SETFOCUS {
+        let _ = key_hook::begin_capture(hwnd);
+    } else if msg == WM_KILLFOCUS {
+        key_hook::end_capture();
+    }
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let vk = wparam.0 as u32;
         // Modifier keys are only part of a chord; wait for the non-modifier
@@ -1693,6 +1701,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            key_hook::end_capture();
             let tray = form.tray;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));

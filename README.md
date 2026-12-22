@@ -48,8 +48,13 @@ capture, so taking one does not interrupt the buffer, and the buffer must be
 running. PrtScrn can be the screenshot hotkey. While VidyaClips runs, a bare
 PrtScrn press is taken for the screenshot and does not reach Windows, so the
 Snipping Tool and other apps do not see that key. Combinations such as
-Ctrl+PrtScrn still reach Windows. The toast is kept out of screenshots by the
-same mechanism as clip toasts.
+Ctrl+PrtScrn still reach Windows. A bare PrtScrn screenshot is also copied to
+the clipboard, as Windows' own PrtScn does, so it pastes straight into other
+apps. The toast is kept out of screenshots by the same mechanism as clip toasts.
+
+To set PrtScrn as the hotkey, click the hotkey field in the Screenshots tab and
+press the key. The field takes PrtScrn while it has focus, so this works even
+though Windows normally takes that key.
 
 ## Settings
 

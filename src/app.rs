@@ -395,7 +395,7 @@ impl App {
                 // Windows owns a bare PrtScrn, so RegisterHotKey cannot be trusted
                 // with it. Watch the key with a keyboard hook instead.
                 if id == ID_HOTKEY_SHOT && hk.vk == VK_SNAPSHOT && hk.mods == 0 {
-                    match key_hook::install(self.hwnd) {
+                    match key_hook::watch_screenshot_key(self.hwnd) {
                         Ok(()) => {
                             log_line(&format!("hotkey {which}: {} (keyboard hook)", hk.pretty()));
                             self.hotkey_shot = id;
@@ -448,7 +448,7 @@ impl App {
     /// does not, so callers can clear all of them before re-registering.
     unsafe fn unregister_hotkey(&mut self, id: i32) {
         if id == ID_HOTKEY_SHOT {
-            key_hook::remove();
+            key_hook::unwatch_screenshot_key();
         }
         let held = match id {
             ID_HOTKEY_FULL => &mut self.hotkey_full,
@@ -533,7 +533,11 @@ impl App {
         );
 
         log_line(&format!("screenshot requested -> {}", path.display()));
-        if !worker.screenshot(path, format) {
+        // A bare PrtScrn also copies the shot to the clipboard, as Windows' own
+        // PrtScn does, since this app takes the key over.
+        let clipboard = Hotkey::parse(&self.settings.hotkey_screenshot)
+            .is_some_and(|hk| hk.vk == VK_SNAPSHOT && hk.mods == 0);
+        if !worker.screenshot(path, format, clipboard) {
             log_line("screenshot dropped: recorder thread is not running");
         }
     }

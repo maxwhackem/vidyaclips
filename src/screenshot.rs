@@ -11,6 +11,12 @@ use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{GlobalFree, HANDLE};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_WICPixelFormat24bppBGR, IWICBitmapFrameEncode, IWICImagingFactory,
@@ -88,6 +94,70 @@ pub fn write(
         return Err(e).with_context(|| format!("rename screenshot into place: {}", path.display()));
     }
     Ok(())
+}
+
+/// Put the pixels on the clipboard as a bitmap (CF_DIB), so they paste into
+/// other apps the way a Windows PrtScn screenshot does. Stored top-down as
+/// 32-bit BGRA with alpha forced to opaque, which every paste target reads.
+pub fn copy_to_clipboard(width: u32, height: u32, bgra: &[u8]) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("nothing to copy: the frame is empty");
+    }
+    let pixel_bytes = width as usize * height as usize * 4;
+    if bgra.len() < pixel_bytes {
+        bail!("frame buffer is too small for the clipboard");
+    }
+
+    // BITMAPINFOHEADER, 40 bytes, little-endian fields. A negative height
+    // marks the rows as top-down.
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(-(height as i32)).to_le_bytes()); // biHeight
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&[0u8; 16]); // resolution and palette fields, unused
+    for px in bgra[..pixel_bytes].chunks_exact(4) {
+        dib.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len()).context("allocate clipboard memory")?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            bail!("lock clipboard memory");
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+        let _ = GlobalUnlock(hmem);
+
+        // Another app may hold the clipboard for a moment; retry briefly.
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            let _ = GlobalFree(Some(hmem));
+            bail!("the clipboard is busy");
+        }
+        let result = EmptyClipboard()
+            .and_then(|_| SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))));
+        let _ = CloseClipboard();
+        match result {
+            // The clipboard owns the memory from here on.
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = GlobalFree(Some(hmem));
+                Err(e).context("set clipboard bitmap")
+            }
+        }
+    }
 }
 
 fn part_path(path: &Path) -> PathBuf {

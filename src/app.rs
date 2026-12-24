@@ -605,6 +605,10 @@ impl App {
                 log_line(&format!("warning: {text}"));
                 self.balloon("VidyaClips", &text, true);
             }
+            UiEvent::Notice(text) => {
+                log_line(&text);
+                self.balloon("VidyaClips", &text, false);
+            }
             UiEvent::Error(text) => {
                 log_line(&format!("recording stopped: {text}"));
                 self.worker = None;

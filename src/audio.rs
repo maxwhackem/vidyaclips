@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Media::Audio::*;
@@ -789,11 +789,77 @@ impl Default for AudioConfig {
     }
 }
 
+/// How long to wait between probes of a source that has not opened yet.
+///
+/// Autostart is the motivating case: VidyaClips can be running before Windows
+/// has published a default audio endpoint, so the first open fails and has to
+/// be retried until the audio service is up. Probing stops for good the moment
+/// a source connects.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Which wanted source a [`SourceSlot`] stands for.
+#[derive(Clone, Copy)]
+enum SourceKind {
+    System,
+    Mic,
+}
+
+impl SourceKind {
+    fn label(self) -> &'static str {
+        match self {
+            SourceKind::System => "system",
+            SourceKind::Mic => "mic",
+        }
+    }
+
+    fn friendly(self) -> &'static str {
+        match self {
+            SourceKind::System => "system audio",
+            SourceKind::Mic => "microphone",
+        }
+    }
+}
+
+/// What a background probe hands back: a live capture plus the ring it writes
+/// into (the existing ring when reconnecting, a fresh one otherwise).
+type ProbeResult = Result<(AudioCapture, Arc<Mutex<AudioRing>>)>;
+
+/// One audio source and its retry state.
+struct SourceSlot {
+    /// PCM history. Survives a capture that dies so a reconnect does not
+    /// throw away what the buffer already recorded.
+    ring: Option<Arc<Mutex<AudioRing>>>,
+    cap: Option<AudioCapture>,
+    /// Set while a probe thread is opening the device. The record loop only
+    /// ever polls it, never waits on it.
+    probe: Option<mpsc::Receiver<ProbeResult>>,
+    /// No new probe starts before this instant.
+    next_probe: Instant,
+}
+
+impl SourceSlot {
+    fn new() -> Self {
+        Self {
+            ring: None,
+            cap: None,
+            probe: None,
+            next_probe: Instant::now(),
+        }
+    }
+
+    /// The capture thread exists and has not reported an error.
+    fn connected(&self) -> bool {
+        self.cap.as_ref().is_some_and(|c| c.alive())
+    }
+}
+
 /// Owns the capture threads and the PCM rings for every enabled source.
 pub struct AudioPipeline {
-    game: Option<Arc<Mutex<AudioRing>>>,
-    mic: Option<Arc<Mutex<AudioRing>>>,
-    captures: Vec<AudioCapture>,
+    game: SourceSlot,
+    mic: SourceSlot,
+    want_game: bool,
+    want_mic: bool,
+    keep_secs: f32,
     game_gain: f32,
     mic_gain: f32,
     bitrate: u32,
@@ -803,13 +869,16 @@ pub struct AudioPipeline {
 
 impl AudioPipeline {
     /// Start whichever sources were requested. A source that fails (unplugged
-    /// mic, no default device) is reported as a warning instead of aborting the
-    /// whole recording.
+    /// mic, no default device yet) is reported as a warning instead of
+    /// aborting the whole recording, and [`Self::retry_missing`] keeps
+    /// opening it in the background until it comes up.
     pub fn start(cfg: AudioConfig, keep_secs: f32) -> Self {
         let mut pipe = Self {
-            game: None,
-            mic: None,
-            captures: Vec::new(),
+            game: SourceSlot::new(),
+            mic: SourceSlot::new(),
+            want_game: cfg.game,
+            want_mic: cfg.mic,
+            keep_secs,
             game_gain: cfg.game_gain,
             mic_gain: cfg.mic_gain,
             bitrate: cfg.bitrate,
@@ -818,37 +887,46 @@ impl AudioPipeline {
         };
 
         if cfg.game {
-            let ring = Arc::new(Mutex::new(AudioRing::new(keep_secs)));
-            match AudioCapture::loopback(ring.clone()) {
-                Ok(c) => {
-                    pipe.captures.push(c);
-                    pipe.game = Some(ring);
-                }
-                Err(e) => pipe
-                    .warnings
-                    .push(format!("system audio unavailable: {e:#}")),
-            }
+            pipe.open_now(SourceKind::System, "system audio unavailable");
         }
         if cfg.mic {
-            let ring = Arc::new(Mutex::new(AudioRing::new(keep_secs)));
-            match AudioCapture::microphone(ring.clone()) {
-                Ok(c) => {
-                    pipe.captures.push(c);
-                    pipe.mic = Some(ring);
-                }
-                Err(e) => pipe.warnings.push(format!("microphone unavailable: {e:#}")),
-            }
+            pipe.open_now(SourceKind::Mic, "microphone unavailable");
         }
         pipe
+    }
+
+    /// Open a source once, synchronously, before recording starts. A failure
+    /// becomes a warning plus a scheduled probe rather than a dead source.
+    fn open_now(&mut self, kind: SourceKind, what: &str) {
+        let ring = Arc::new(Mutex::new(AudioRing::new(self.keep_secs)));
+        let opened = match kind {
+            SourceKind::System => AudioCapture::loopback(ring.clone()),
+            SourceKind::Mic => AudioCapture::microphone(ring.clone()),
+        };
+        match opened {
+            Ok(cap) => {
+                let slot = self.slot_mut(kind);
+                slot.ring = Some(ring);
+                slot.cap = Some(cap);
+            }
+            Err(e) => {
+                self.warnings.push(format!("{what}: {e:#}"));
+                self.slot_mut(kind).next_probe = Instant::now() + PROBE_INTERVAL;
+            }
+        }
     }
 
     /// A pipeline with no devices, fed a generated tone. Lets the whole audio
     /// path (ring -> mix -> AAC -> MP4) be tested without touching hardware.
     pub fn synthetic(keep_secs: f32, bitrate: u32) -> Self {
+        let mut game = SourceSlot::new();
+        game.ring = Some(Arc::new(Mutex::new(AudioRing::new(keep_secs))));
         Self {
-            game: Some(Arc::new(Mutex::new(AudioRing::new(keep_secs)))),
-            mic: None,
-            captures: Vec::new(),
+            game,
+            mic: SourceSlot::new(),
+            want_game: false,
+            want_mic: false,
+            keep_secs,
             game_gain: 1.0,
             mic_gain: 1.0,
             bitrate,
@@ -858,7 +936,102 @@ impl AudioPipeline {
     }
 
     pub fn active(&self) -> bool {
-        self.game.is_some() || self.mic.is_some()
+        self.game.ring.is_some() || self.mic.ring.is_some()
+    }
+
+    fn wanted(&self, kind: SourceKind) -> bool {
+        match kind {
+            SourceKind::System => self.want_game,
+            SourceKind::Mic => self.want_mic,
+        }
+    }
+
+    fn slot(&self, kind: SourceKind) -> &SourceSlot {
+        match kind {
+            SourceKind::System => &self.game,
+            SourceKind::Mic => &self.mic,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: SourceKind) -> &mut SourceSlot {
+        match kind {
+            SourceKind::System => &mut self.game,
+            SourceKind::Mic => &mut self.mic,
+        }
+    }
+
+    /// Re-open every wanted source that is missing or whose capture thread has
+    /// died (no default endpoint at startup, mic unplugged mid-session).
+    ///
+    /// The record loop calls this while the buffer runs. It never blocks — a
+    /// probe opens the device on its own thread — and it does nothing at all
+    /// while a source is healthy, so an open source is never probed again.
+    /// Returns a note for each source that just connected.
+    pub fn retry_missing(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        self.pump(SourceKind::System, &mut notes);
+        self.pump(SourceKind::Mic, &mut notes);
+        notes
+    }
+
+    fn pump(&mut self, kind: SourceKind, notes: &mut Vec<String>) {
+        if !self.wanted(kind) {
+            return;
+        }
+        let keep_secs = self.keep_secs;
+        let now = Instant::now();
+        let slot = self.slot_mut(kind);
+
+        if slot.connected() {
+            // Open and healthy: nothing to re-check.
+            return;
+        }
+        let outcome = slot.probe.as_ref().map(|rx| rx.try_recv());
+        if let Some(outcome) = outcome {
+            match outcome {
+                Ok(Ok((cap, ring))) => {
+                    slot.ring = Some(ring);
+                    slot.cap = Some(cap);
+                    slot.probe = None;
+                    notes.push(format!("{} connected", kind.friendly()));
+                }
+                Ok(Err(_)) => {
+                    // Endpoint still missing; try again after the interval.
+                    slot.probe = None;
+                    slot.next_probe = now + PROBE_INTERVAL;
+                }
+                Err(mpsc::TryRecvError::Empty) => {} // still opening
+                Err(_) => {
+                    // Probe thread died without reporting; start another.
+                    slot.probe = None;
+                    slot.next_probe = now + PROBE_INTERVAL;
+                }
+            }
+            return;
+        }
+        if now < slot.next_probe {
+            return;
+        }
+
+        // Opening a device can block while the audio service is still coming
+        // up, so every probe runs on its own thread and this loop only polls
+        // for the result on a later call.
+        let ring = slot.ring.clone();
+        let (tx, rx) = mpsc::channel::<ProbeResult>();
+        let spawned = std::thread::Builder::new()
+            .name(format!("audio-probe-{}", kind.label()))
+            .spawn(move || {
+                let ring = ring.unwrap_or_else(|| Arc::new(Mutex::new(AudioRing::new(keep_secs))));
+                let result = match kind {
+                    SourceKind::System => AudioCapture::loopback(ring.clone()),
+                    SourceKind::Mic => AudioCapture::microphone(ring.clone()),
+                };
+                let _ = tx.send(result.map(|cap| (cap, ring)));
+            });
+        match spawned {
+            Ok(_) => slot.probe = Some(rx),
+            Err(_) => slot.next_probe = now + PROBE_INTERVAL,
+        }
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -870,7 +1043,7 @@ impl AudioPipeline {
             return;
         };
         let pcm = tone.next(frames);
-        if let Some(ring) = &self.game {
+        if let Some(ring) = &self.game.ring {
             if let Ok(mut r) = ring.lock() {
                 r.push(pts, pcm);
             }
@@ -881,10 +1054,12 @@ impl AudioPipeline {
     pub fn mix(&self, start: i64, end: i64) -> Vec<i16> {
         let game = self
             .game
+            .ring
             .as_ref()
             .map(|r| r.lock().unwrap().extract(start, end));
         let mic = self
             .mic
+            .ring
             .as_ref()
             .map(|r| r.lock().unwrap().extract(start, end));
         mix(
@@ -898,17 +1073,23 @@ impl AudioPipeline {
     /// One-line state for the CLI, including any source that died mid-record.
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(r) = &self.game {
-            let r = r.lock().unwrap();
-            parts.push(format!("system {:.1}s/{} pkt", r.span_secs(), r.packets()));
-        }
-        if let Some(r) = &self.mic {
-            let r = r.lock().unwrap();
-            parts.push(format!("mic {:.1}s/{} pkt", r.span_secs(), r.packets()));
-        }
-        for c in &self.captures {
-            if let Some(e) = c.error() {
-                parts.push(format!("{} failed: {e}", c.label));
+        for kind in [SourceKind::System, SourceKind::Mic] {
+            let slot = self.slot(kind);
+            let Some(ring) = &slot.ring else {
+                continue;
+            };
+            // A live capture, or the synthetic tone source that needs no
+            // device: report what has been recorded so far.
+            if slot.connected() || slot.cap.is_none() {
+                let ring = ring.lock().unwrap();
+                parts.push(format!(
+                    "{} {:.1}s/{} pkt",
+                    kind.label(),
+                    ring.span_secs(),
+                    ring.packets()
+                ));
+            } else if let Some(e) = slot.cap.as_ref().and_then(|c| c.error()) {
+                parts.push(format!("{} failed: {}", kind.label(), e));
             }
         }
         if parts.is_empty() {
@@ -990,5 +1171,26 @@ mod tests {
         let pcm = t.next(480);
         assert_eq!(pcm.len(), 480 * CHANNELS);
         assert!(pcm.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn retry_stays_silent_when_nothing_is_wanted() {
+        // Nothing to open means nothing to probe: the retry path must not
+        // touch a device, spawn a thread or report a connection.
+        let mut pipe = AudioPipeline::start(
+            AudioConfig {
+                game: false,
+                mic: false,
+                ..AudioConfig::default()
+            },
+            30.0,
+        );
+        assert!(pipe.warnings.is_empty());
+        assert!(!pipe.active());
+        assert!(pipe.retry_missing().is_empty());
+
+        let mut tone = AudioPipeline::synthetic(30.0, 192_000);
+        assert!(tone.retry_missing().is_empty());
+        assert!(tone.active());
     }
 }

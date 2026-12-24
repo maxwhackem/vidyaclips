@@ -52,6 +52,8 @@ pub enum UiEvent {
         audio: Option<String>,
     },
     Warning(String),
+    /// Informational, e.g. an audio source that came up after being retried.
+    Notice(String),
     Error(String),
     Status(Status),
     SaveStarted {
@@ -305,6 +307,14 @@ fn record_loop(
                 last_pts = pts;
                 last_push = Instant::now();
             }
+        }
+
+        // Audio sources that failed to open (autostart can beat the audio
+        // service to the default endpoint) or died mid-run are probed until
+        // they connect; a note is posted the moment one does. This is free
+        // while every source is healthy.
+        for note in rec.retry_audio() {
+            notify.post(UiEvent::Notice(note));
         }
 
         if Instant::now() >= next_status {

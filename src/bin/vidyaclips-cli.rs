@@ -154,15 +154,33 @@ fn audio_check(args: &[String]) -> Result<()> {
         mic_gain: 1.0,
         bitrate: a.get_or("--audio-bitrate", 192_000),
     };
-    let pipe = AudioPipeline::start(cfg, secs + 5.0);
+    let mut pipe = AudioPipeline::start(cfg, secs + 5.0);
     for w in &pipe.warnings {
         eprintln!("warning: {w}");
+    }
+    if !pipe.warnings.is_empty() {
+        eprintln!("probing for up to 10 s...");
+    }
+    // Autostart-style failure: keep probing until the source opens, the same
+    // way the tray app does while the buffer runs.
+    let probe_until = Instant::now() + Duration::from_secs(10);
+    while !pipe.active() && Instant::now() < probe_until {
+        for note in pipe.retry_missing() {
+            println!("{note}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     if !pipe.active() {
         bail!("no audio source available");
     }
     println!("listening for {secs:.1} s...");
-    std::thread::sleep(std::time::Duration::from_secs_f32(secs));
+    let listen_until = Instant::now() + Duration::from_secs_f32(secs);
+    while Instant::now() < listen_until {
+        for note in pipe.retry_missing() {
+            println!("{note}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     let end = audio::now_ticks();
     let start = end - (secs as f64 * audio::TICKS as f64) as i64;
@@ -353,6 +371,11 @@ fn capture(args: &[String]) -> Result<()> {
     let mut seen_any = false;
 
     while Instant::now() < deadline {
+        // Same reconnect behaviour as the tray app: a source that failed to
+        // open is probed until it connects, and the note is printed once.
+        for note in rec.retry_audio() {
+            println!("{note}");
+        }
         let (w, h) = cap.size();
         if (w, h) != (sw, sh) {
             rec.set_source_size(w, h)?;

@@ -108,6 +108,16 @@ impl Recorder {
             .unwrap_or_default()
     }
 
+    /// Re-open audio sources that failed at startup or died mid-run. Returns a
+    /// note for each source that just connected; empty (and free) while every
+    /// wanted source is healthy.
+    pub fn retry_audio(&mut self) -> Vec<String> {
+        self.audio
+            .as_mut()
+            .map(|a| a.retry_missing())
+            .unwrap_or_default()
+    }
+
     pub fn frame_dur(&self) -> i64 {
         self.frame_dur
     }

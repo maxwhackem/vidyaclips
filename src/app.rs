@@ -775,6 +775,9 @@ impl App {
             text.push_str(" · recording");
             if let Some(status) = &self.status {
                 text.push_str(&format!(" · {:.0}s buffered", status.buffered_secs.floor()));
+                if status.capture_stale {
+                    text.push_str(" · capture stalled");
+                }
             }
         } else {
             text.push_str(" · paused");
@@ -836,6 +839,9 @@ impl App {
     fn show_menu(&mut self) {
         let status = match (&self.worker, &self.status) {
             (None, _) => "Buffer stopped".to_string(),
+            (Some(_), Some(s)) if s.capture_stale => {
+                "Recording paused · capture stalled (no new frames)".to_string()
+            }
             (Some(_), Some(s)) => format!("Recording · {:.1} s buffered", s.buffered_secs),
             (Some(_), None) => "Starting...".to_string(),
         };

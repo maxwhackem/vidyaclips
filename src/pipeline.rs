@@ -5,7 +5,7 @@
 //! feed it, so the interesting logic exists in exactly one place.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
@@ -19,6 +19,11 @@ use crate::ring::{Packet, Ring};
 /// Keep this much more than the clip length so a save is never starved.
 pub const HISTORY_MARGIN_SECS: f32 = 6.0;
 
+/// How long a known-broken capture source may go without a real frame before
+/// saves are refused. Bridges ordinary mode switches (a second or so), but is
+/// far too short to let an exclusive-fullscreen stall masquerade as recording.
+pub const CAPTURE_STALE_GRACE: Duration = Duration::from_secs(2);
+
 pub struct Recorder {
     pub gpu: Gpu,
     enc: Encoder,
@@ -30,6 +35,14 @@ pub struct Recorder {
     bgra_cursor: usize,
     /// Timestamp of the most recent frame actually handed to the encoder.
     last_pts: i64,
+    /// When the most recent *real* captured frame arrived. Duplicates do not
+    /// touch this: it is the freshness signal for refusing stale saves.
+    last_real_at: Option<Instant>,
+    /// Set by the caller from the capture source's health. While true (past
+    /// [`CAPTURE_STALE_GRACE`]) the newest picture in the ring is old no matter
+    /// what its timestamps say, so snapshots are refused.
+    capture_down: bool,
+    capture_device_removed: bool,
     audio: Option<AudioPipeline>,
     pub frames: u64,
     pub duplicated: u64,
@@ -70,6 +83,9 @@ impl Recorder {
             free_slots,
             bgra_cursor: 0,
             last_pts: 0,
+            last_real_at: None,
+            capture_down: false,
+            capture_device_removed: false,
             audio: None,
             frames: 0,
             duplicated: 0,
@@ -106,6 +122,48 @@ impl Recorder {
             .as_ref()
             .map(|a| a.warnings.clone())
             .unwrap_or_default()
+    }
+
+    /// Mirror the capture source's health into the recorder, so a save can tell
+    /// "the newest frame is old because the source is down" from "the screen
+    /// simply has not changed". Free to call every loop iteration.
+    pub fn set_capture_down(&mut self, down: bool, device_removed: bool) {
+        self.capture_down = down;
+        self.capture_device_removed = device_removed;
+    }
+
+    pub fn capture_down(&self) -> bool {
+        self.capture_down
+    }
+
+    /// Why a snapshot would be a lie right now, or `None` if the newest real
+    /// frame is fresh enough to save. A healthy but static screen is fine:
+    /// only a source that *reports itself down* trips this, and only once the
+    /// grace period for ordinary mode switches has passed.
+    fn stale_capture_reason(&self) -> Option<String> {
+        if !self.capture_down {
+            return None;
+        }
+        let age = self.last_real_at.map(|t| t.elapsed());
+        match age {
+            Some(a) if a <= CAPTURE_STALE_GRACE => None,
+            Some(a) => {
+                let what = if self.capture_device_removed {
+                    "capture stalled (GPU device suspended — exclusive fullscreen app?)"
+                } else {
+                    "capture stalled (desktop duplication down)"
+                };
+                Some(format!(
+                    "{what}: last new frame was {} ago; the buffer is paused, not \
+                     recording new pictures. Switch the game to borderless/windowed \
+                     or exit fullscreen, then save again",
+                    fmt_age(a)
+                ))
+            }
+            None => Some(
+                "capture is down and no frame has arrived yet (still warming up?)".to_string(),
+            ),
+        }
     }
 
     /// Re-open audio sources that failed at startup or died mid-run. Returns a
@@ -165,7 +223,11 @@ impl Recorder {
         let idx = self.bgra_cursor;
         self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
         self.gpu.copy_bgra(idx, texture);
-        self.encode(idx, pts)
+        let result = self.encode(idx, pts);
+        if result.is_ok() {
+            self.last_real_at = Some(Instant::now());
+        }
+        result
     }
 
     /// Feed a CPU BGRA frame (synthetic path).
@@ -173,7 +235,11 @@ impl Recorder {
         let idx = self.bgra_cursor;
         self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
         self.gpu.upload_bgra(idx, data, row_pitch);
-        self.encode(idx, pts)
+        let result = self.encode(idx, pts);
+        if result.is_ok() {
+            self.last_real_at = Some(Instant::now());
+        }
+        result
     }
 
     /// Copy the newest captured frame to the CPU as BGRA, at capture
@@ -190,7 +256,10 @@ impl Recorder {
 
     /// Re-encode the newest frame under a new timestamp. WGC only delivers frames
     /// when the screen changes, so a paused game would otherwise leave holes in
-    /// the timeline and make clips play back too fast.
+    /// the timeline and make clips play back too fast. Callers must only use
+    /// this for a healthy-but-static screen (briefly, while a down source
+    /// recovers): stretching it across a long outage re-stamps an old picture
+    /// as current, which is exactly what the stale-save guard refuses.
     pub fn duplicate_last(&mut self, pts: i64) -> Result<()> {
         let idx = (self.bgra_cursor + self.gpu.bgra_count() - 1) % self.gpu.bgra_count();
         self.duplicated += 1;
@@ -266,6 +335,13 @@ impl Recorder {
     /// encoded packets and ~6 MB of audio) and lets the actual encode/write
     /// happen on a saver thread while recording continues.
     pub fn snapshot(&self, secs: f32) -> Result<ClipSnapshot> {
+        // Refuse to write a clip whose newest picture is old. Duplicated
+        // frames carry current timestamps, so without this check an
+        // exclusive-fullscreen stall saved an hour-old frame under today's
+        // filename, with live audio over it.
+        if let Some(reason) = self.stale_capture_reason() {
+            bail!(reason);
+        }
         let mut clip = self.ring.extract(secs);
         if clip.is_empty() {
             bail!("nothing buffered yet (capture still warming up?)");
@@ -326,6 +402,16 @@ impl Recorder {
             start,
             end,
         })
+    }
+}
+
+/// Human-friendly age for user-facing messages: `42s`, `7m`.
+fn fmt_age(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 120 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{s}s")
     }
 }
 

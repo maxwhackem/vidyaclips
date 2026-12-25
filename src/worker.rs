@@ -42,6 +42,9 @@ pub struct Status {
     pub codec: &'static str,
     pub audio: Option<String>,
     pub uptime_secs: u64,
+    /// True while the capture source is down past the grace period: the ring's
+    /// newest picture is old and saves will be refused until it recovers.
+    pub capture_stale: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -234,7 +237,13 @@ fn record_loop(
     // or a menu). Re-encoding the last frame on this cadence keeps the replay
     // timeline continuous without paying full frame-rate encoder cost.
     let idle_dup_after = Duration::from_millis(100);
-    let mut last_push = Instant::now();
+    // When the last *real* captured frame arrived. Duplicates must not update
+    // this: it is how a down source (exclusive fullscreen took the display)
+    // is told apart from a merely static screen.
+    let mut last_real_at = Instant::now();
+    let mut last_duplicate_at = Instant::now();
+    // One warning per stall (and one "recovered" notice), not one per loop.
+    let mut capture_stale_warned = false;
 
     loop {
         // Commands first: a save request should be answered before more frames
@@ -291,21 +300,49 @@ fn record_loop(
                 rec.pump()?;
             }
             if pushed > 0 {
-                last_push = Instant::now();
+                last_real_at = Instant::now();
             }
         } else {
             rec.pump()?;
         }
 
+        // Mirror the source's health into the recorder (so saves are refused
+        // while it is down) and tell the user once, clearly, instead of
+        // letting the tray keep claiming a full buffer of fresh video.
+        let source_down = cap.capture_down();
+        rec.set_capture_down(source_down, cap.device_removed());
+        let capture_stale = source_down
+            && seen_any
+            && last_real_at.elapsed() >= crate::pipeline::CAPTURE_STALE_GRACE;
+        if capture_stale && !capture_stale_warned {
+            capture_stale_warned = true;
+            let age = last_real_at.elapsed().as_secs();
+            notify.post(UiEvent::Warning(format!(
+                "capture stalled: no new frame for {age}s — the buffer is paused, \
+                 not recording new pictures. Switch the game to borderless/windowed \
+                 or exit fullscreen"
+            )));
+        } else if !source_down && capture_stale_warned {
+            capture_stale_warned = false;
+            notify.post(UiEvent::Notice("capture recovered".to_string()));
+        }
+
         // Static screen: duplicate the newest frame now and then so a clip
         // captured after a long pause still covers the requested wall-clock
-        // span instead of stopping at the last delivered frame.
-        if rec.frames > 0 && last_push.elapsed() >= idle_dup_after {
-            let pts = audio::now_ticks();
-            if pts > last_pts {
-                rec.duplicate_last(pts)?;
-                last_pts = pts;
-                last_push = Instant::now();
+        // span instead of stopping at the last delivered frame. While the
+        // source is *down*, only duplicate inside the brief grace window that
+        // bridges an ordinary mode switch; beyond it, stop advancing the
+        // timeline — a frozen ring plus a refused save beats an hour-old
+        // picture stamped with today's time.
+        if rec.frames > 0 && last_duplicate_at.elapsed() >= idle_dup_after {
+            let within_grace = last_real_at.elapsed() < crate::pipeline::CAPTURE_STALE_GRACE;
+            if !source_down || within_grace {
+                let pts = audio::now_ticks();
+                if pts > last_pts {
+                    rec.duplicate_last(pts)?;
+                    last_pts = pts;
+                    last_duplicate_at = Instant::now();
+                }
             }
         }
 
@@ -328,6 +365,7 @@ fn record_loop(
                 codec: cfg.codec.pretty(),
                 audio: rec.audio_describe(),
                 uptime_secs: started.elapsed().as_secs(),
+                capture_stale,
             }));
             next_status = Instant::now() + Duration::from_secs(1);
         }

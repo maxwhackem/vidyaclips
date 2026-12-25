@@ -369,6 +369,8 @@ fn capture(args: &[String]) -> Result<()> {
     let wait_ms = ((frame_dur / 10_000) as u32).clamp(1, 34);
     let mut last_pts = 0i64;
     let mut seen_any = false;
+    let mut last_real_at = Instant::now();
+    let mut stale_warned = false;
 
     while Instant::now() < deadline {
         // Same reconnect behaviour as the tray app: a source that failed to
@@ -398,9 +400,29 @@ fn capture(args: &[String]) -> Result<()> {
                 Ok(true)
             })?;
         }
+        // Same health gate as the tray app: while the source reports itself
+        // down (e.g. exclusive fullscreen took the display), stop stamping
+        // duplicates beyond the grace window, and let the save below refuse
+        // rather than write the last frame over and over.
+        let source_down = cap.capture_down();
+        rec.set_capture_down(source_down, cap.device_removed());
+        if source_down && seen_any && !stale_warned
+            && last_real_at.elapsed() >= vidyaclips::pipeline::CAPTURE_STALE_GRACE
+        {
+            stale_warned = true;
+            eprintln!(
+                "warning: capture stalled (no new frame for {}s); buffer paused",
+                last_real_at.elapsed().as_secs()
+            );
+        } else if !source_down && stale_warned {
+            stale_warned = false;
+            println!("capture recovered");
+        }
         if got == 0 {
             rec.pump()?;
-            if seen_any {
+            let within_grace =
+                last_real_at.elapsed() < vidyaclips::pipeline::CAPTURE_STALE_GRACE;
+            if seen_any && (!source_down || within_grace) {
                 // Stamp duplicates from the wall clock, exactly like the tray
                 // app, so a real frame arriving after a stall is never clamped
                 // to "one tick later".
@@ -410,6 +432,7 @@ fn capture(args: &[String]) -> Result<()> {
             }
         } else {
             seen_any = true;
+            last_real_at = Instant::now();
         }
     }
 

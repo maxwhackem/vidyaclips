@@ -24,10 +24,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTPUT_DESC, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -71,6 +71,22 @@ pub struct DesktopDuplication {
     last_attempt: Option<Instant>,
     /// First failure of the current outage, kept so recovery can be logged once.
     last_error: Option<String>,
+    /// True while the duplication is known-broken: invalidated by a display
+    /// transition (mode switch, lock, exclusive fullscreen) and not yet proven
+    /// live again. Only a real presented frame clears it — a wait timeout or a
+    /// successful `DuplicateOutput` alone does not, because an exclusive-
+    /// fullscreen app can accept the new interface while never showing up on
+    /// the composed desktop. The worker uses this to tell "source down" apart
+    /// from "screen is static": duplicates are fine for the latter, but for the
+    /// former they would silently re-stamp an old picture with fresh timestamps.
+    down: bool,
+    /// True when a reopen failed with `DXGI_ERROR_DEVICE_REMOVED` (the GPU
+    /// device instance was suspended, typically by an exclusive-fullscreen app
+    /// taking the display). Rebuilding on the same device keeps failing with
+    /// that code until the display comes back, so it is reported separately.
+    device_removed: bool,
+    /// When the last presented frame was copied. Diagnostic only.
+    last_present_at: Option<Instant>,
 }
 
 impl DesktopDuplication {
@@ -119,12 +135,33 @@ impl DesktopDuplication {
                 outage_logged: false,
                 last_attempt: None,
                 last_error: None,
+                down: false,
+                device_removed: false,
+                last_present_at: None,
             })
         }
     }
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Whether the duplication is known-broken and no new desktop picture can
+    /// be expected until a presented frame proves otherwise. Distinct from a
+    /// healthy-but-static desktop, which simply times out.
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    /// Whether reopening most recently failed because the GPU device instance
+    /// was suspended (`DXGI_ERROR_DEVICE_REMOVED`).
+    pub fn device_removed(&self) -> bool {
+        self.device_removed
+    }
+
+    /// How long ago the last presented frame was copied, if any has been.
+    pub fn last_present_age(&self) -> Option<Duration> {
+        self.last_present_at.map(|t| t.elapsed())
     }
 
     /// Wait up to `timeout_ms` for the next desktop update. Returns the frame's
@@ -151,8 +188,13 @@ impl DesktopDuplication {
             drop(resource);
             let code = e.code();
             if code == DXGI_ERROR_WAIT_TIMEOUT {
+                // No new frame, but the interface is intact. Deliberately do
+                // NOT mark healthy here: after an invalidation this is exactly
+                // what an exclusive-fullscreen app looks like (the rebuilt
+                // interface is accepted, AcquireNextFrame just times out
+                // forever), and calling it healthy used to leave the worker
+                // duplicating the last frame indefinitely.
                 self.duplication = Some(duplication);
-                self.mark_healthy();
                 return Ok(None);
             }
             if needs_reacquire(code) {
@@ -195,13 +237,22 @@ impl DesktopDuplication {
         }
 
         self.duplication = Some(duplication);
-        self.mark_healthy();
+        // Only a copied, presented frame proves the source is live again.
+        // Pointer-only updates (copy_frame -> None) and failed copies do not.
+        if matches!(result, Ok(Some(_))) {
+            self.last_present_at = Some(Instant::now());
+            self.mark_healthy();
+        }
         result
     }
 
     fn invalidate(&mut self, call: &str, code: HRESULT) {
         self.duplication = None;
         self.copy = None;
+        self.down = true;
+        if code == DXGI_ERROR_DEVICE_REMOVED {
+            self.device_removed = true;
+        }
         self.secure_desktop_logged = false;
         if !self.outage_logged {
             self.outage_logged = true;
@@ -214,6 +265,8 @@ impl DesktopDuplication {
     }
 
     fn mark_healthy(&mut self) {
+        self.down = false;
+        self.device_removed = false;
         self.secure_desktop_logged = false;
         if self.outage_logged {
             self.outage_logged = false;
@@ -230,8 +283,10 @@ impl DesktopDuplication {
     }
 
     /// Try to rebuild the duplication, at most once per [`REACQUIRE_INTERVAL`].
-    /// Always returns `None`: while the desktop is unavailable the caller just
-    /// keeps producing the last frame, and the next call retries.
+    /// Always returns `None`: while the desktop is unavailable no picture can
+    /// be produced, so the caller pauses (see [`DesktopDuplication::is_down`])
+    /// instead of stamping the last frame with fresh timestamps, and the next
+    /// call retries.
     fn reacquire(&mut self, timeout_ms: u32) -> Option<(i64, ID3D11Texture2D)> {
         if let Some(delay) = retry_delay(self.last_attempt, timeout_ms) {
             if !delay.is_zero() {
@@ -247,8 +302,8 @@ impl DesktopDuplication {
             if self.last_error.is_none() {
                 let text = format!("{e:#}");
                 crate::config::log_line(&format!(
-                    "capture: desktop duplication unavailable ({text}); buffering the last \
-                     frame and retrying"
+                    "capture: desktop duplication unavailable ({text}); retrying (the \
+                     buffer is paused, not recording new pictures)"
                 ));
                 self.last_error = Some(text);
             }
@@ -335,9 +390,19 @@ impl DesktopDuplication {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
             let (_adapter, output, width, height) = find_output(&factory, self.monitor)?;
             let unknown: IUnknown = self.device.cast()?;
-            let duplication = output
-                .DuplicateOutput(&unknown)
-                .context("DuplicateOutput (reopen)")?;
+            let duplication = match output.DuplicateOutput(&unknown) {
+                Ok(d) => d,
+                Err(e) => {
+                    // DEVICE_REMOVED here means the device instance is
+                    // suspended (exclusive fullscreen took the display).
+                    // Remember it: the worker reports it, and rebuilding on
+                    // this device will keep failing until the desktop returns.
+                    if e.code() == DXGI_ERROR_DEVICE_REMOVED {
+                        self.device_removed = true;
+                    }
+                    return Err(e).context("DuplicateOutput (reopen)");
+                }
+            };
             self._output = output;
             self.duplication = Some(duplication);
             self.width = width;
@@ -361,6 +426,7 @@ fn needs_reacquire(code: HRESULT) -> bool {
     code == DXGI_ERROR_ACCESS_LOST
         || code == DXGI_ERROR_SESSION_DISCONNECTED
         || code == DXGI_ERROR_INVALID_CALL
+        || code == DXGI_ERROR_DEVICE_REMOVED
 }
 
 /// How long the caller should wait before the next re-acquire attempt.
@@ -454,6 +520,10 @@ mod tests {
         assert!(needs_reacquire(DXGI_ERROR_SESSION_DISCONNECTED));
         assert!(needs_reacquire(DXGI_ERROR_INVALID_CALL));
         assert!(needs_reacquire(HRESULT(0x887A_0001u32 as i32)));
+        // Exclusive fullscreen suspending the device must also drop the
+        // interface, not leave the worker waiting on a dead one.
+        assert!(needs_reacquire(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(needs_reacquire(HRESULT(0x887A_0005u32 as i32)));
 
         assert!(!needs_reacquire(DXGI_ERROR_WAIT_TIMEOUT));
         assert!(!needs_reacquire(E_ACCESSDENIED));

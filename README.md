@@ -211,7 +211,10 @@ WASAPI loopback + mic → PCM ring ─────────────┤  (
 
 - **Windowed/borderless only.** Exclusive fullscreen bypasses the desktop
   compositor and would require hooking the game; that is out of scope and would
-  be anti-cheat hostile.
+  be anti-cheat hostile. If a game does take the display exclusively, capture
+  stalls: VidyaClips pauses the buffer, warns once ("capture stalled"), and
+  refuses saves instead of writing the last frame over and over — switch the
+  game to borderless/windowed, or exit fullscreen, and capture recovers.
 - **Passive capture only.** No DLL injection, no API hooks, no overlay. Both
   capture paths are documented OS APIs and never touch the game process.
 - No AV1: the RX 6600 has no AV1 encoder. H.264 and HEVC are hardware encoded.

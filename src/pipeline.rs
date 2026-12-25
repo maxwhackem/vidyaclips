@@ -43,6 +43,10 @@ pub struct Recorder {
     /// what its timestamps say, so snapshots are refused.
     capture_down: bool,
     capture_device_removed: bool,
+    /// When the most recent encoded packet entered the ring (seeded at
+    /// construction so a from-the-start wedge is also caught). Capture can be
+    /// healthy while this goes stale — that is the encoder-wedge signal.
+    last_packet_at: Option<Instant>,
     audio: Option<AudioPipeline>,
     pub frames: u64,
     pub duplicated: u64,
@@ -86,6 +90,7 @@ impl Recorder {
             last_real_at: None,
             capture_down: false,
             capture_device_removed: false,
+            last_packet_at: Some(Instant::now()),
             audio: None,
             frames: 0,
             duplicated: 0,
@@ -141,29 +146,81 @@ impl Recorder {
     /// only a source that *reports itself down* trips this, and only once the
     /// grace period for ordinary mode switches has passed.
     fn stale_capture_reason(&self) -> Option<String> {
-        if !self.capture_down {
-            return None;
-        }
-        let age = self.last_real_at.map(|t| t.elapsed());
-        match age {
-            Some(a) if a <= CAPTURE_STALE_GRACE => None,
-            Some(a) => {
-                let what = if self.capture_device_removed {
-                    "capture stalled (GPU device suspended — exclusive fullscreen app?)"
-                } else {
-                    "capture stalled (desktop duplication down)"
-                };
-                Some(format!(
-                    "{what}: last new frame was {} ago; the buffer is paused, not \
-                     recording new pictures. Switch the game to borderless/windowed \
-                     or exit fullscreen, then save again",
-                    fmt_age(a)
-                ))
+        if self.capture_down {
+            let age = self.last_real_at.map(|t| t.elapsed());
+            match age {
+                Some(a) if a <= CAPTURE_STALE_GRACE => {}
+                Some(a) => {
+                    let what = if self.capture_device_removed {
+                        "capture stalled (GPU device suspended — exclusive fullscreen app?)"
+                    } else {
+                        "capture stalled (desktop duplication down)"
+                    };
+                    return Some(format!(
+                        "{what}: last new frame was {} ago; the buffer is paused, not \
+                         recording new pictures. Switch the game to borderless/windowed \
+                         or exit fullscreen, then save again",
+                        fmt_age(a)
+                    ));
+                }
+                None => {
+                    return Some(
+                        "capture is down and no frame has arrived yet (still warming up?)"
+                            .to_string(),
+                    );
+                }
             }
-            None => Some(
-                "capture is down and no frame has arrived yet (still warming up?)".to_string(),
-            ),
         }
+        // Encoder wedge: capture may be delivering frames happily, but nothing
+        // is being encoded into the ring, so its newest packet is old no
+        // matter what the timestamps say. Duplicates keep packets flowing on
+        // a healthy static screen, so a gap here cannot be a pause — the
+        // pipeline is stuck and every save would loop the same old segment.
+        if let Some(a) = self.last_packet_at.map(|t| t.elapsed()) {
+            if a > ENCODER_STALL_GRACE {
+                return Some(format!(
+                    "encoder stalled: no new encoded frame for {}; the buffer is \
+                     wedged (VidyaClips is rebuilding it) — try saving again in a \
+                     few seconds, or restart recording if it persists",
+                    fmt_age(a)
+                ));
+            }
+        }
+        None
+    }
+
+    /// How long since the last encoded packet entered the ring.
+    pub fn last_packet_age(&self) -> Option<Duration> {
+        self.last_packet_at.map(|t| t.elapsed())
+    }
+
+    /// When the last encoded packet entered the ring. Lets recovery logic
+    /// require a packet strictly newer than a rebuild, rather than trusting
+    /// the seeded clock.
+    pub fn last_packet_instant(&self) -> Option<Instant> {
+        self.last_packet_at
+    }
+
+    /// How long since a real captured frame was actually submitted to the
+    /// encoder (a frame dropped for lack of a converter slot does not count:
+    /// the encoder is the thing that decides whether packets can flow).
+    pub fn last_real_age(&self) -> Option<Duration> {
+        self.last_real_at.map(|t| t.elapsed())
+    }
+
+    /// `(frames_in, frames_out, frames_dropped, no_sample_outputs, inflight,
+    /// free_converter_slots)` — the encoder-health counters for diagnostics.
+    /// `inflight` pinned at the pool size (3) with `frames_in` still climbing
+    /// is the signature of a wedged transform.
+    pub fn encoder_stats(&self) -> (u64, u64, u64, u64, usize, usize) {
+        (
+            self.enc.frames_in,
+            self.enc.frames_out,
+            self.enc.frames_dropped,
+            self.enc.no_sample_outputs,
+            self.enc.inflight_len(),
+            self.free_slots.len(),
+        )
     }
 
     /// Re-open audio sources that failed at startup or died mid-run. Returns a
@@ -295,6 +352,7 @@ impl Recorder {
     }
 
     fn push_packet(&mut self, p: EncodedPacket) {
+        self.last_packet_at = Some(Instant::now());
         self.ring.push(Packet {
             pts: p.pts,
             dur: p.dur,
@@ -309,6 +367,51 @@ impl Recorder {
         self.enc.poll()?;
         self.free_slots.extend(self.enc.take_free_slots());
         self.collect()
+    }
+
+    /// Replace the hardware encoder with a fresh one on the same device,
+    /// keeping the ring and audio. Recovery for a wedged transform or leaked
+    /// converter slots: the old encoder merely borrowed the NV12 pool, so its
+    /// slots are simply reclaimed. Parameter sets repopulate on the next
+    /// keyframe; the ring keeps its invariant meanwhile.
+    pub fn rebuild_encoder(&mut self) -> Result<()> {
+        self.enc = Encoder::new(self.cfg, &self.gpu.device_manager)
+            .context("create replacement hardware encoder")?;
+        self.free_slots = (0..self.gpu.nv12_count()).collect();
+        Ok(())
+    }
+
+    /// Replace the whole GPU device, encoder and ring (audio is kept).
+    /// Recovery for a suspended/removed device instance, which no amount of
+    /// encoder rebuilding on the same device can fix. The caller must drop
+    /// anything borrowing the old device (the capture source) first, then
+    /// re-create it from the new device and call `set_source_size` again.
+    /// Buffered video is discarded — by the time this runs it is stale.
+    pub fn rebuild_device(&mut self) -> Result<()> {
+        let gpu = Gpu::new(
+            self.cfg.width,
+            self.cfg.height,
+            self.cfg.width,
+            self.cfg.height,
+        )
+        .context("create replacement D3D11 device")?;
+        let enc = Encoder::new(self.cfg, &gpu.device_manager)
+            .context("create hardware encoder on replacement device")?;
+        let keep = self.keep_secs + HISTORY_MARGIN_SECS;
+        let max_bytes =
+            ((self.cfg.peak_bitrate() as f64 / 8.0) * keep as f64 * 1.25) as usize + (16 << 20);
+        self.gpu = gpu;
+        self.enc = enc;
+        self.ring = Ring::new(keep, max_bytes);
+        self.free_slots = (0..self.gpu.nv12_count()).collect();
+        self.bgra_cursor = 0;
+        self.last_pts = 0;
+        self.last_real_at = None;
+        self.last_packet_at = Some(Instant::now());
+        self.frames = 0;
+        self.duplicated = 0;
+        self.skipped = 0;
+        Ok(())
     }
 
     /// Flush the encoder and drain everything it still holds.

@@ -304,6 +304,26 @@ impl Source {
         }
     }
 
+    /// Whether the capture source is known-broken (desktop duplication
+    /// invalidated and not yet proven live again by a presented frame), as
+    /// opposed to healthy-but-static. WGC has no equivalent signal, so it
+    /// always reports healthy here and the worker falls back to duplicating.
+    pub fn capture_down(&self) -> bool {
+        match &self.inner {
+            Inner::Wgc(_) => false,
+            Inner::Dup { dup, .. } => dup.is_down(),
+        }
+    }
+
+    /// Whether the last duplication failure was the GPU device instance being
+    /// suspended (`DXGI_ERROR_DEVICE_REMOVED`).
+    pub fn device_removed(&self) -> bool {
+        match &self.inner {
+            Inner::Wgc(_) => false,
+            Inner::Dup { dup, .. } => dup.device_removed(),
+        }
+    }
+
     /// Current frame size. Desktop Duplication can come back at a different
     /// resolution after a mode change, so this is asked every loop pass instead
     /// of being cached when the source was created.

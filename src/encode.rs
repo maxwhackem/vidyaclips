@@ -245,6 +245,7 @@ impl Encoder {
             pulled_outputs: 0,
             frames_dropped: 0,
             stream_changes: 0,
+            no_sample_outputs: 0,
         })
     }
 
@@ -424,11 +425,19 @@ impl Encoder {
         // to release, and leaking one per frame would grow without bound.
         let events = unsafe { ManuallyDrop::take(&mut buffer.pEvents) };
         drop(events);
-        if let Some(sample) = sample {
-            self.pulled_outputs += 1;
-            if let Some(pkt) = self.sample_to_packet(&sample)? {
-                self.frames_out += 1;
-                self.packets.push(pkt);
+        match sample {
+            Some(sample) => {
+                self.pulled_outputs += 1;
+                if let Some(pkt) = self.sample_to_packet(&sample)? {
+                    self.frames_out += 1;
+                    self.packets.push(pkt);
+                }
+            }
+            None => {
+                // ProcessOutput said success but produced nothing. Counted so
+                // a slow slot leak is visible in diagnostics instead of
+                // silently starving the ring hours later.
+                self.no_sample_outputs += 1;
             }
         }
         Ok(())

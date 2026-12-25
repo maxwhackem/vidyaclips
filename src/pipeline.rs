@@ -24,6 +24,13 @@ pub const HISTORY_MARGIN_SECS: f32 = 6.0;
 /// far too short to let an exclusive-fullscreen stall masquerade as recording.
 pub const CAPTURE_STALE_GRACE: Duration = Duration::from_secs(2);
 
+/// How long the encoder may go without producing a single packet before it is
+/// considered wedged. Duplicates keep it fed every 100 ms on a healthy static
+/// screen, so any gap this long means no output is coming at all — currently
+/// the only symptom of a wedged MFT (or leaked converter slots) was the ring
+/// freezing silently on an old segment while the tray claimed a full buffer.
+pub const ENCODER_STALL_GRACE: Duration = Duration::from_secs(5);
+
 pub struct Recorder {
     pub gpu: Gpu,
     enc: Encoder,
@@ -280,8 +287,9 @@ impl Recorder {
         let idx = self.bgra_cursor;
         self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
         self.gpu.copy_bgra(idx, texture);
+        let submitted_before = self.enc.frames_in;
         let result = self.encode(idx, pts);
-        if result.is_ok() {
+        if result.is_ok() && self.enc.frames_in > submitted_before {
             self.last_real_at = Some(Instant::now());
         }
         result
@@ -292,8 +300,9 @@ impl Recorder {
         let idx = self.bgra_cursor;
         self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
         self.gpu.upload_bgra(idx, data, row_pitch);
+        let submitted_before = self.enc.frames_in;
         let result = self.encode(idx, pts);
-        if result.is_ok() {
+        if result.is_ok() && self.enc.frames_in > submitted_before {
             self.last_real_at = Some(Instant::now());
         }
         result
@@ -319,8 +328,15 @@ impl Recorder {
     /// as current, which is exactly what the stale-save guard refuses.
     pub fn duplicate_last(&mut self, pts: i64) -> Result<()> {
         let idx = (self.bgra_cursor + self.gpu.bgra_count() - 1) % self.gpu.bgra_count();
-        self.duplicated += 1;
-        self.encode(idx, pts)
+        let submitted_before = self.enc.frames_in;
+        self.encode(idx, pts)?;
+        // Only count duplicates the encoder actually took; a wedged encoder
+        // drops them on the floor (see `skipped`), and the counter should
+        // say what reached the ring's input, not what was attempted.
+        if self.enc.frames_in > submitted_before {
+            self.duplicated += 1;
+        }
+        Ok(())
     }
 
     fn encode(&mut self, bgra_idx: usize, pts: i64) -> Result<()> {

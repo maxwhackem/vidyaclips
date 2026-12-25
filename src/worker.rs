@@ -310,6 +310,8 @@ fn record_loop(
             }
             if pushed > 0 {
                 last_real_at = Instant::now();
+                real_gap_warned = false;
+                source_rebuilt_for_gap = false;
             }
         } else {
             rec.pump()?;

@@ -134,6 +134,11 @@ pub struct Encoder {
     pulled_outputs: u64,
     pub frames_dropped: u64,
     pub stream_changes: u32,
+    /// `ProcessOutput` successes that handed back no sample. Each one strands
+    /// its converter slot in `inflight` forever (the slot-release accounting
+    /// keys off pulled samples), so this counter is the fingerprint of an
+    /// encoder that is slowly leaking its way to a full stall.
+    pub no_sample_outputs: u64,
 }
 
 impl Encoder {
@@ -279,6 +284,13 @@ impl Encoder {
     /// Texture slots the caller may write into again.
     pub fn take_free_slots(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.done_slots)
+    }
+
+    /// Converter slots currently owned by the transform (submitted, output not
+    /// yet pulled). Diagnostic: pinned at the pool size while `frames_in`
+    /// climbs means the encoder has wedged and every new frame will be dropped.
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
     }
 
     /// Drive the transform: consume events, submit the pending frame if wanted,

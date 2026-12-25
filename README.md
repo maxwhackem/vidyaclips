@@ -206,6 +206,12 @@ WASAPI loopback + mic → PCM ring ─────────────┤  (
   pause still covers the requested wall-clock span.
 - Sample durations come from timestamp deltas, so variable frame delivery and
   duplicated frames stay in sync with real time.
+- If the encoder ever wedges (no encoded frames while capture is healthy), the
+  buffer would otherwise freeze on an old segment while looking full.
+  VidyaClips detects the missing packets, refuses saves, and rebuilds the
+  encoder — escalating to a fresh GPU device and capture source if needed.
+  A `heartbeat:` line every 30 s in the log records frame/packet counters and
+  ages for diagnosing stalls.
 
 ## Limitations and design choices
 

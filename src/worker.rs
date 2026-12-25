@@ -244,6 +244,15 @@ fn record_loop(
     let mut last_duplicate_at = Instant::now();
     // One warning per stall (and one "recovered" notice), not one per loop.
     let mut capture_stale_warned = false;
+    // Encoder packet watchdog state (see the watchdog block in the loop):
+    // rebuild timestamps drive the escalation encoder -> device -> stop.
+    let mut packet_stall_warned = false;
+    let mut encoder_rebuilt_at: Option<Instant> = None;
+    let mut device_rebuilt_at: Option<Instant> = None;
+    // Healthy-source real-frame gap (static screen vs silently dead capture).
+    let mut real_gap_warned = false;
+    let mut source_rebuilt_for_gap = false;
+    let mut next_heartbeat = Instant::now() + Duration::from_secs(30);
 
     loop {
         // Commands first: a save request should be answered before more frames
@@ -327,6 +336,125 @@ fn record_loop(
             notify.post(UiEvent::Notice("capture recovered".to_string()));
         }
 
+        // Encoder packet watchdog. Capture can be perfectly healthy while the
+        // encoder wedges (slots never come back, the device was suspended
+        // during an exclusive-fullscreen episode, ...): frames keep being
+        // offered, nothing is encoded, and the ring silently freezes on an
+        // old segment while the tray still shows a full buffer — every save
+        // then loops the same stale 30 s. Duplicates keep the encoder fed on
+        // a healthy static screen, so no packet for the grace period while
+        // the source is up means wedged (while the source is down, packets
+        // legitimately stop and the capture health path above owns it).
+        // Rebuild in stages — encoder, then the whole device — refuse saves
+        // meanwhile (Recorder::snapshot), and stop loudly rather than
+        // zombie-record if even a fresh device wedges.
+        let packet_stalled = !source_down
+            && rec.frames > 0
+            && rec
+                .last_packet_age()
+                .map_or(false, |a| a >= crate::pipeline::ENCODER_STALL_GRACE);
+        if packet_stalled {
+            if !packet_stall_warned {
+                packet_stall_warned = true;
+                let age = rec.last_packet_age().map(|a| a.as_secs()).unwrap_or(0);
+                notify.post(UiEvent::Warning(format!(
+                    "encoder stalled: no encoded frames for {age}s — rebuilding it. \
+                     Saves are refused until it recovers"
+                )));
+            }
+            match (encoder_rebuilt_at, device_rebuilt_at) {
+                (None, _) => match rec.rebuild_encoder() {
+                    Ok(()) => {
+                        log_line("capture: encoder rebuilt after packet stall");
+                        encoder_rebuilt_at = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        return Err(e.context("rebuild hardware encoder after stall"));
+                    }
+                },
+                (Some(at), None) if at.elapsed() >= crate::pipeline::ENCODER_STALL_GRACE => {
+                    // A fresh encoder on the same device wedged too: the device
+                    // instance itself is likely suspended. Drop the capture
+                    // source first (it owns the one-per-output duplication on
+                    // the old device), rebuild device+encoder+ring, then
+                    // re-open capture on the new device.
+                    log_line(
+                        "capture: encoder still stalled after rebuild; rebuilding GPU \
+                         device and capture source",
+                    );
+                    drop(cap);
+                    rec.rebuild_device()
+                        .context("rebuild GPU device after encoder stall")?;
+                    rec.set_source_size(source_w, source_h)
+                        .context("restore source size after device rebuild")?;
+                    cap = Source::monitor(&rec.gpu.device, monitor.hmonitor(), capture)
+                        .context("recreate capture source after device rebuild")?;
+                    seen_any = false;
+                    last_real_at = Instant::now();
+                    device_rebuilt_at = Some(Instant::now());
+                }
+                (_, Some(at)) if at.elapsed() >= crate::pipeline::ENCODER_STALL_GRACE => {
+                    return Err(anyhow!(
+                        "encoder stalled: no encoded frames even after rebuilding the \
+                         encoder and GPU device; recording stopped"
+                    ));
+                }
+                _ => {}
+            }
+        } else if packet_stall_warned {
+            // Require an actual packet newer than the last rebuild before
+            // declaring recovery: right after a rebuild there are no packets
+            // yet (frames == 0), which must not clear the escalation state —
+            // a still-wedged fresh device has to reach the loud stop above.
+            let rebuilt_at = [encoder_rebuilt_at, device_rebuilt_at]
+                .into_iter()
+                .flatten()
+                .max();
+            let recovered = match (rec.last_packet_instant(), rebuilt_at) {
+                (Some(p), Some(r)) => p > r,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if recovered {
+                packet_stall_warned = false;
+                encoder_rebuilt_at = None;
+                device_rebuilt_at = None;
+                notify.post(UiEvent::Notice("encoder recovered".to_string()));
+            }
+        }
+
+        // Healthy-source real-frame gap: the screen may simply be static, so
+        // this stays in the log (the heartbeat shows the age too) and saves
+        // remain allowed. The one silently-dying backend is WGC — a closed
+        // pool/session just stops signalling — so recreate its session after
+        // 5 minutes without a frame. Desktop Duplication errors instead of
+        // going quiet, so it needs no such resurrection.
+        if seen_any && !source_down {
+            let gap = last_real_at.elapsed();
+            if gap >= Duration::from_secs(60) && !real_gap_warned {
+                real_gap_warned = true;
+                log_line(&format!(
+                    "capture: no new real frame for {}s (static screen, or capture \
+                     silently stalled)",
+                    gap.as_secs()
+                ));
+            }
+            if gap >= Duration::from_secs(300)
+                && !source_rebuilt_for_gap
+                && cap.backend() == "Windows Graphics Capture"
+            {
+                source_rebuilt_for_gap = true;
+                log_line(
+                    "capture: recreating Windows Graphics Capture session after 5m \
+                     without a frame",
+                );
+                drop(cap);
+                cap = Source::monitor(&rec.gpu.device, monitor.hmonitor(), capture)
+                    .context("recreate Windows Graphics Capture session")?;
+                last_real_at = Instant::now();
+            }
+        }
+
         // Static screen: duplicate the newest frame now and then so a clip
         // captured after a long pause still covers the requested wall-clock
         // span instead of stopping at the last delivered frame. While the
@@ -365,10 +493,49 @@ fn record_loop(
                 codec: cfg.codec.pretty(),
                 audio: rec.audio_describe(),
                 uptime_secs: started.elapsed().as_secs(),
-                capture_stale,
+                capture_stale: capture_stale || packet_stalled,
             }));
             next_status = Instant::now() + Duration::from_secs(1);
         }
+
+        // Periodic log heartbeat: a stall that produces no warnings should
+        // still be diagnosable after the fact from the log alone. In
+        // particular enc_in climbing while enc_out/inflight stay pinned at
+        // the pool size (3) is the wedged-encoder signature, and skipped
+        // climbing confirms frames are being dropped for lack of slots.
+        if Instant::now() >= next_heartbeat {
+            next_heartbeat = Instant::now() + Duration::from_secs(30);
+            let (enc_in, enc_out, enc_dropped, enc_no_sample, inflight, free_slots) =
+                rec.encoder_stats();
+            log_line(&format!(
+                "heartbeat: uptime {}s frames {} duplicated {} skipped {} ring {:.1}s/{:.1}MB \
+                 last_packet {} ago last_real {} ago enc_in {} enc_out {} dropped {} \
+                 no_sample {} inflight {} free_slots {} backend {}",
+                started.elapsed().as_secs(),
+                rec.frames,
+                rec.duplicated,
+                rec.skipped,
+                rec.ring_span_secs(),
+                rec.ring_bytes() as f64 / 1e6,
+                age_text(rec.last_packet_age()),
+                age_text(rec.last_real_age()),
+                enc_in,
+                enc_out,
+                enc_dropped,
+                enc_no_sample,
+                inflight,
+                free_slots,
+                cap.backend(),
+            ));
+        }
+    }
+}
+
+/// `42s` / `never` for heartbeat diagnostics.
+fn age_text(age: Option<Duration>) -> String {
+    match age {
+        Some(a) => format!("{}s", a.as_secs()),
+        None => "never".to_string(),
     }
 }
 

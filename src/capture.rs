@@ -149,10 +149,13 @@ impl Capture {
                 .context("CreateForMonitor")?;
             let sz: SizeInt32 = item.Size()?;
 
+            // Six-deep pool (not three): absorbs bursts where the record loop
+            // is briefly busy converting/encoding, instead of the OS dropping
+            // presented frames that we then never see.
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
+                6,
                 sz,
             )
             .context("CreateFreeThreaded frame pool")?;

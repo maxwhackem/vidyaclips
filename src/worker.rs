@@ -464,7 +464,10 @@ fn record_loop(
         // bridges an ordinary mode switch; beyond it, stop advancing the
         // timeline — a frozen ring plus a refused save beats an hour-old
         // picture stamped with today's time.
-        if rec.frames > 0 && last_duplicate_at.elapsed() >= idle_dup_after {
+        if rec.frames > 0
+            && last_real_at.elapsed() >= idle_dup_after
+            && last_duplicate_at.elapsed() >= idle_dup_after
+        {
             let within_grace = last_real_at.elapsed() < crate::pipeline::CAPTURE_STALE_GRACE;
             if !source_down || within_grace {
                 let pts = audio::now_ticks();

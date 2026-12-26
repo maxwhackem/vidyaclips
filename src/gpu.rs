@@ -192,7 +192,13 @@ impl Gpu {
         self.nv12.clear();
         self.enc_w = width;
         self.enc_h = height;
-        for _ in 0..3 {
+        // Eight converter targets, not three: sustained encode throughput is
+        // capped at slots / encoder latency, and 3 slots at ~70 ms latency
+        // measurably throttled 60 fps capture to ~43 fps recorded ("skipped"
+        // frames). Eight absorbs normal MFT latency with headroom; the cost
+        // is ~8 encode-sized NV12 textures of VRAM (~100 MB at 4K, ~37 MB at
+        // 1440p).
+        for _ in 0..8 {
             self.nv12
                 .push(Nv12Target::new(&self.device, width, height)?);
         }

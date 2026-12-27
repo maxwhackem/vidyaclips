@@ -35,8 +35,10 @@ pub const CHANNELS: usize = 2;
 /// Media Foundation / packet timeline: 100 ns ticks.
 pub const TICKS: i64 = 10_000_000;
 
+/// Tick duration of `frames` samples, rounded up so that converting the
+/// result back with [`ticks_to_frames`] never drops a sample.
 pub fn frames_to_ticks(frames: u32) -> i64 {
-    (frames as i64 * TICKS + SAMPLE_RATE as i64 / 2) / SAMPLE_RATE as i64
+    (frames as i64 * TICKS + SAMPLE_RATE as i64 - 1) / SAMPLE_RATE as i64
 }
 
 /// Current QPC time in 100 ns units, the same clock WGC and WASAPI report.
@@ -58,13 +60,41 @@ pub fn ticks_to_frames(ticks: i64) -> i64 {
     (ticks as i128 * SAMPLE_RATE as i128 / TICKS as i128) as i64
 }
 
+/// Signed duration in ticks to frames, rounded to nearest. Used to anchor clip
+/// windows, where a half-sample offset does not matter but the sign does.
+fn ticks_to_samples_round(ticks: i64) -> i64 {
+    let num = ticks as i128 * SAMPLE_RATE as i128;
+    let half = TICKS as i128 / 2;
+    let q = if num >= 0 {
+        (num + half) / TICKS as i128
+    } else {
+        -((-num + half) / TICKS as i128)
+    };
+    q as i64
+}
+
 // ---------------------------------------------------------------------------
 // PCM ring
 // ---------------------------------------------------------------------------
 
+/// A real jump in the stream timestamp beyond this is treated as a gap in the
+/// capture (for example loopback going idle while nothing plays), not jitter.
+/// QPC wobble between consecutive loopback packets is typically well under
+/// 1 ms; 4 ms leaves several times that much headroom.
+const JUMP_THRESHOLD_TICKS: i64 = 40_000; // 4 ms
+
 #[derive(Debug)]
 pub struct PcmPacket {
-    pub pts: i64,
+    /// First sample of this packet in the ring's contiguous timeline, in
+    /// frames at [`SAMPLE_RATE`]. Consecutive packets are chained by frame
+    /// counts so timestamp jitter cannot open gaps or overlaps; holes appear
+    /// only for real capture discontinuities.
+    pub start: i64,
+    /// Raw QPC timestamp of the packet's first sample, in 100 ns ticks. Used
+    /// only to anchor clip windows to wall time: WASAPI timestamps jitter by
+    /// more than a sample between packets, so they are unfit for placing
+    /// samples.
+    pub qpc: i64,
     /// Interleaved stereo s16.
     pub data: Vec<i16>,
 }
@@ -74,8 +104,8 @@ impl PcmPacket {
         (self.data.len() / CHANNELS) as u32
     }
 
-    fn end_pts(&self) -> i64 {
-        self.pts + frames_to_ticks(self.frames())
+    fn end(&self) -> i64 {
+        self.start + self.frames() as i64
     }
 }
 
@@ -104,13 +134,45 @@ impl AudioRing {
         }
     }
 
+    /// Append synthetic/offline PCM whose wall-clock position is given
+    /// directly as `pts` in ticks (the generated tone shares the video clock).
     pub fn push(&mut self, pts: i64, data: Vec<i16>) {
+        self.push_packet(Some(pts), false, data);
+    }
+
+    /// Append PCM straight from a WASAPI capture packet.
+    ///
+    /// `qpc` is the packet's raw QPC timestamp in 100 ns ticks, or `None` when
+    /// the device did not provide one. `discontinuity` mirrors the capture
+    /// client's data-discontinuity flag. Samples are placed contiguously after
+    /// the previous packet; the raw timestamp only opens a silence gap when
+    /// the stream actually stopped or jumped, so ordinary timestamp jitter can
+    /// no longer carve silent gaps or overlapping copies into the audio.
+    pub fn push_captured(&mut self, qpc: Option<i64>, discontinuity: bool, data: Vec<i16>) {
+        self.push_packet(qpc, discontinuity, data);
+    }
+
+    fn push_packet(&mut self, qpc: Option<i64>, discontinuity: bool, data: Vec<i16>) {
         if data.is_empty() {
             return;
         }
+        let (start, qpc) = match self.packets.back() {
+            None => (0, qpc.unwrap_or(0)),
+            Some(prev) => {
+                let expected = prev.qpc + frames_to_ticks(prev.frames());
+                let raw = qpc.unwrap_or(expected);
+                let delta = raw - expected;
+                let mut start = prev.end();
+                let jumped = discontinuity || delta.abs() > JUMP_THRESHOLD_TICKS;
+                if jumped && delta > 0 {
+                    start += ticks_to_samples_round(delta);
+                }
+                (start, raw)
+            }
+        };
         self.bytes += data.len() * 2;
         self.received += 1;
-        self.packets.push_back(PcmPacket { pts, data });
+        self.packets.push_back(PcmPacket { start, qpc, data });
 
         while self.packets.len() > 1 {
             let too_long = self.span_secs() > self.max_secs;
@@ -126,7 +188,7 @@ impl AudioRing {
 
     pub fn span_secs(&self) -> f32 {
         match (self.packets.front(), self.packets.back()) {
-            (Some(a), Some(b)) => (b.end_pts() - a.pts) as f32 / TICKS as f32,
+            (Some(a), Some(b)) => (b.end() - a.start) as f32 / SAMPLE_RATE as f32,
             _ => 0.0,
         }
     }
@@ -139,30 +201,43 @@ impl AudioRing {
         self.packets.len()
     }
 
-    /// Copy the PCM covering `[start, end)` into a fresh buffer, filling any
-    /// gap with silence. This is what makes audio/video sync exact: the caller
-    /// asks for the same tick range the video clip spans.
+    /// Copy the PCM covering `[start, end)` (wall-clock QPC ticks) into a
+    /// fresh buffer, filling any gap with silence. This is what makes
+    /// audio/video sync exact: the caller asks for the same tick range the
+    /// video clip spans.
     pub fn extract(&self, start: i64, end: i64) -> Vec<i16> {
-        if end <= start {
-            return Vec::new();
-        }
         let total_frames = ticks_to_frames(end - start).max(0) as usize;
         let mut out = vec![0i16; total_frames * CHANNELS];
+        if total_frames == 0 {
+            return out;
+        }
+        // Anchor the window with the packet whose raw timestamp is nearest its
+        // start. That packet's qpc <-> sample-position pair maps the requested
+        // wall-clock window onto the contiguous sample timeline, staying
+        // accurate even if the audio clock drifts from QPC over a long
+        // recording, without ever placing samples by jittery timestamps.
+        let Some(anchor) = self
+            .packets
+            .iter()
+            .min_by_key(|p| (p.qpc as i128 - start as i128).abs())
+        else {
+            return out;
+        };
+        let win_start = anchor.start + ticks_to_samples_round(start - anchor.qpc);
+        let win_end = win_start + total_frames as i64;
 
         for pkt in &self.packets {
-            let pkt_start = pkt.pts;
-            let pkt_end = pkt.end_pts();
-            let ov_start = pkt_start.max(start);
-            let ov_end = pkt_end.min(end);
+            let pkt_start = pkt.start;
+            let pkt_end = pkt.end();
+            let ov_start = pkt_start.max(win_start);
+            let ov_end = pkt_end.min(win_end);
             if ov_end <= ov_start {
                 continue;
             }
-            let src_off = ticks_to_frames(ov_start - pkt_start).max(0) as usize;
-            let dst_off = ticks_to_frames(ov_start - start).max(0) as usize;
-            let want = ticks_to_frames(ov_end - ov_start).max(0) as usize;
-            let src_frames = pkt.data.len() / CHANNELS;
-            let n = want
-                .min(src_frames.saturating_sub(src_off))
+            let src_off = (ov_start - pkt_start) as usize;
+            let dst_off = (ov_start - win_start) as usize;
+            let n = ((ov_end - ov_start) as usize)
+                .min(pkt.frames() as usize - src_off)
                 .min(total_frames.saturating_sub(dst_off));
             if n == 0 {
                 continue;
@@ -341,8 +416,6 @@ fn capture_loop(
 
         let mut freq = 0i64;
         QueryPerformanceFrequency(&mut freq).ok();
-        let mut last_pts = 0i64;
-        let mut seen = false;
 
         while !stop.load(Ordering::Relaxed) {
             let pending = match capture.GetNextPacketSize() {
@@ -380,15 +453,12 @@ fn capture_loop(
                 }
             }
 
-            let pts = if qpc != 0 && freq > 0 {
-                (qpc as u128 * TICKS as u128 / freq as u128) as i64
-            } else if seen {
-                last_pts + frames_to_ticks(pending)
+            let qpc_ticks = if qpc != 0 && freq > 0 {
+                Some((qpc as u128 * TICKS as u128 / freq as u128) as i64)
             } else {
-                0
+                None
             };
-            seen = true;
-            last_pts = pts;
+            let discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
 
             if let Err(e) = capture.ReleaseBuffer(frames) {
                 *error.lock().unwrap() = Some(format!("ReleaseBuffer: {e}"));
@@ -396,7 +466,7 @@ fn capture_loop(
             }
 
             if let Ok(mut r) = ring.lock() {
-                r.push(pts, data);
+                r.push_captured(qpc_ticks, discontinuity, data);
             }
         }
 
@@ -1104,11 +1174,8 @@ impl AudioPipeline {
 mod tests {
     use super::*;
 
-    fn packet(pts: i64, frames: u32, value: i16) -> PcmPacket {
-        PcmPacket {
-            pts,
-            data: vec![value; frames as usize * CHANNELS],
-        }
+    fn pcm(frames: u32, value: i16) -> Vec<i16> {
+        vec![value; frames as usize * CHANNELS]
     }
 
     #[test]
@@ -1116,8 +1183,8 @@ mod tests {
         let mut ring = AudioRing::new(30.0);
         // Two contiguous 10 ms packets.
         let dur = frames_to_ticks(480);
-        ring.push(1_000_000, packet(0, 480, 100).data);
-        ring.push(1_000_000 + dur, packet(0, 480, 200).data);
+        ring.push(1_000_000, pcm(480, 100));
+        ring.push(1_000_000 + dur, pcm(480, 200));
 
         let out = ring.extract(1_000_000 + dur / 2, 1_000_000 + dur + dur / 2);
         let frames = out.len() / CHANNELS;
@@ -1129,9 +1196,9 @@ mod tests {
     #[test]
     fn gaps_are_silence() {
         let mut ring = AudioRing::new(30.0);
-        ring.push(0, packet(0, 480, 300).data);
+        ring.push(0, pcm(480, 300));
         // A full second later, a second packet.
-        ring.push(TICKS, packet(0, 480, 400).data);
+        ring.push(TICKS, pcm(480, 400));
 
         // 20 ms window strictly inside the gap.
         let out = ring.extract(frames_to_ticks(480), frames_to_ticks(1440));
@@ -1140,10 +1207,126 @@ mod tests {
     }
 
     #[test]
+    fn qpc_jitter_does_not_gap_or_duplicate_audio() {
+        let mut ring = AudioRing::new(30.0);
+        let base = 5_000_000_000i64;
+        let dur = frames_to_ticks(480);
+        // Sub-millisecond timestamp wobble like real loopback packets show.
+        let jitter = [0i64, 110, -125, 90, -70, 210, 0, -230, 45, -55, 150, -150];
+        let count = 48u32;
+        for i in 0..count {
+            let raw = base + i as i64 * dur + jitter[i as usize % jitter.len()];
+            ring.push_captured(Some(raw), false, pcm(480, (i + 1) as i16));
+        }
+
+        // Start of packet 6, whose raw timestamp has no error.
+        let start = base + 6 * dur;
+        let out = ring.extract(start, start + 10 * dur);
+        assert_eq!(out.len(), 10 * 480 * CHANNELS);
+        for k in 0..10 {
+            let expect = (6 + k + 1) as i16;
+            let block = &out[k * 480 * CHANNELS..(k + 1) * 480 * CHANNELS];
+            assert!(
+                block.iter().all(|&s| s == expect),
+                "packet {k} corrupted (expected {expect}, got {})",
+                block[0]
+            );
+        }
+    }
+
+    #[test]
+    fn real_gap_is_silence_and_jitter_is_absorbed_after_it() {
+        let mut ring = AudioRing::new(30.0);
+        let base = 2_000_000_000i64;
+        let dur = frames_to_ticks(480);
+        let gap = TICKS / 2; // 500 ms with no loopback packets
+        ring.push_captured(Some(base), false, pcm(480, 1));
+        ring.push_captured(Some(base + dur + gap + 75), false, pcm(480, 2));
+        ring.push_captured(Some(base + 2 * dur + gap + 30), false, pcm(480, 3));
+
+        let out = ring.extract(base, base + 2 * dur + gap + dur);
+        let frames = out.len() / CHANNELS;
+        assert_eq!(frames, 480 + 24_000 + 480 + 480);
+        let sample = |f: usize| out[f * CHANNELS];
+        assert_eq!(sample(0), 1);
+        assert_eq!(sample(479), 1);
+        assert!(
+            out[480 * CHANNELS..24_480 * CHANNELS]
+                .iter()
+                .all(|&s| s == 0),
+            "500 ms gap should be silence"
+        );
+        assert_eq!(sample(24_480), 2);
+        assert_eq!(sample(24_959), 2);
+        assert_eq!(sample(24_960), 3);
+        assert_eq!(sample(25_439), 3);
+    }
+
+    #[test]
+    fn discontinuity_flag_keeps_even_small_gaps() {
+        let mut ring = AudioRing::new(30.0);
+        let base = 1_000_000_000i64;
+        let dur = frames_to_ticks(480);
+        ring.push_captured(Some(base), false, pcm(480, 5));
+        // 2 ms late, under the jump threshold, but flagged as a discontinuity.
+        ring.push_captured(Some(base + dur + 20_000), true, pcm(480, 6));
+
+        let out = ring.extract(base, base + 2 * dur + 20_000);
+        let frames = out.len() / CHANNELS;
+        assert_eq!(frames, 480 + 96 + 480);
+        assert_eq!(out[0], 5);
+        assert_eq!(out[479 * CHANNELS], 5);
+        assert!(
+            out[480 * CHANNELS..576 * CHANNELS]
+                .iter()
+                .all(|&s| s == 0),
+            "flagged gap should be silence"
+        );
+        assert_eq!(out[576 * CHANNELS], 6);
+    }
+
+    #[test]
+    fn extract_anchors_to_nearest_packet_under_clock_drift() {
+        let mut ring = AudioRing::new(30.0);
+        let base = 3_000_000_000i64;
+        let dur = frames_to_ticks(480);
+        // Audio clock ~200 ppm slower than QPC: 20 extra ticks per 10 ms packet.
+        let drift = 20i64;
+        let count = 200u32;
+        for i in 0..count {
+            let raw = base + i as i64 * (dur + drift);
+            ring.push_captured(Some(raw), false, pcm(480, (i % 1000 + 1) as i16));
+        }
+
+        let k = 180usize;
+        let start = base + k as i64 * (dur + drift);
+        let out = ring.extract(start, start + 5 * dur);
+        assert_eq!(out.len(), 5 * 480 * CHANNELS);
+        for j in 0..5usize {
+            let expect = ((k + j) % 1000 + 1) as i16;
+            let block = &out[j * 480 * CHANNELS..(j + 1) * 480 * CHANNELS];
+            assert!(
+                block.iter().all(|&s| s == expect),
+                "packet {} misaligned (expected {expect}, got {})",
+                k + j,
+                block[0]
+            );
+        }
+    }
+
+    #[test]
+    fn frame_tick_roundtrip_never_loses_a_sample() {
+        for n in [1u32, 441, 446, 448, 480, 799, 1024, 4800] {
+            let ticks = frames_to_ticks(n);
+            assert_eq!(ticks_to_frames(ticks), n as i64, "roundtrip {n}");
+        }
+    }
+
+    #[test]
     fn ring_prunes_by_time_not_all_at_once() {
         let mut ring = AudioRing::new(0.01);
         for i in 0..10 {
-            ring.push(i * TICKS, packet(0, 480, 1).data);
+            ring.push(i * TICKS, pcm(480, 1));
         }
         assert!(ring.packets() >= 1);
         assert!(ring.span_secs() <= 9.0);
